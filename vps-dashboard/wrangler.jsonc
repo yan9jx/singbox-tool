@@ -32,8 +32,8 @@
   },
   "routes": [
     {
-      "pattern": "home.example.com",
-      "custom_domain": true
+      "pattern": "home.example.com/*",
+      "zone_name": "example.com"
     }
   ]
 }
