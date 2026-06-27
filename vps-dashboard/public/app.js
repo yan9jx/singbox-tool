@@ -195,7 +195,7 @@ function setSync(message, className) {
 
 function apiFetch(path, options = {}, token = state.viewToken) {
   const headers = new Headers(options.headers || {});
-  if (token) headers.set("x-view-token", token);
+  if (token) headers.set("x-view-token", encodeURIComponent(token));
   return fetch(path, { ...options, headers, cache: "no-store" });
 }
 

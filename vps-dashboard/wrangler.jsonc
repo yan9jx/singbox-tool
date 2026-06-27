@@ -32,7 +32,7 @@
   },
   "routes": [
     {
-      "pattern": "home.example.com/*",
+      "pattern": "status.example.com/*",
       "zone_name": "example.com"
     }
   ]

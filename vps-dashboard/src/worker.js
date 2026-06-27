@@ -201,7 +201,7 @@ function isIngestAuthorized(request, env) {
 
 function isViewAuthorized(request, env) {
   const token = request.headers.get("x-view-token") || "";
-  return env.VIEW_TOKEN && safeEqual(token, env.VIEW_TOKEN);
+  return env.VIEW_TOKEN && safeEqual(token, encodeURIComponent(env.VIEW_TOKEN));
 }
 
 function safeEqual(left, right) {
