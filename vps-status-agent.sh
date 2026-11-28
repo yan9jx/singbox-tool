@@ -93,7 +93,7 @@ cat > "$APP" <<'PY'
 #!/usr/bin/env python3
 import argparse, collections, concurrent.futures, glob, ipaddress, json, math, os, platform, re, shutil, socket, statistics, subprocess, threading, time, urllib.request, uuid
 
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 CONF = "/etc/ejectors-vps-agent.conf"
 STATE = "/var/lib/ejectors-vps-agent/state.json"
 UPDATE_STATE = "/var/lib/ejectors-vps-agent/update.json"
@@ -435,7 +435,7 @@ def ping_target(target):
         for sequence in range(1, sent + 1):
             rtt = replies.get(str(sequence))
             packet_points.append([int(first_sent_at + (sequence - 1) * PING_INTERVAL_SECONDS), round(rtt, 1) if rtt is not None else None,
-                                  0 if str(sequence) in replies else 100 if can_identify_losses else None])
+                                  0 if str(sequence) in replies else 100])
         loss = round((sent - received) * 100.0 / sent, 1)
         address_match = re.search(r"^PING\s+\S+\s+\((\d+\.\d+\.\d+\.\d+)\)", output, re.MULTILINE)
         latency = round(float(statistics.median(samples)), 1) if samples else None
@@ -541,7 +541,7 @@ def packet_seconds(batches):
         if at < end - 29: continue
         packets = points[at]
         rtts = [point[1] for point in packets if point[1] is not None and point[2] == 0]
-        loss = round(sum(point[2] for point in packets) / len(packets), 2) if all(point[2] is not None for point in packets) else None
+        loss = round(sum(100 if point[2] is None else point[2] for point in packets) / len(packets), 2)
         seconds.append([at, round(statistics.fmean(rtts), 1) if rtts else None, loss])
     return seconds
 
