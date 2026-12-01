@@ -465,7 +465,7 @@ install_node() {
   read -r -p "节点名称 [XHTTP]: " name
   name="${name:-XHTTP}"; name="${name// /-}"
 
-  mkdir -p "$XRAY_DIR"; tmp="$(mktemp)"
+  mkdir -p "$XRAY_DIR"; tmp="$(mktemp --suffix=.json)"
   cat >"$tmp" <<EOF
 {
   "log": { "loglevel": "warning" },
