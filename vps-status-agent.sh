@@ -93,7 +93,7 @@ cat > "$APP" <<'PY'
 #!/usr/bin/env python3
 import argparse, collections, concurrent.futures, glob, ipaddress, json, math, os, platform, re, shutil, socket, statistics, subprocess, threading, time, urllib.request, uuid
 
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 CONF = "/etc/ejectors-vps-agent.conf"
 STATE = "/var/lib/ejectors-vps-agent/state.json"
 UPDATE_STATE = "/var/lib/ejectors-vps-agent/update.json"
@@ -102,6 +102,9 @@ PING_COUNT = 5
 PING_INTERVAL_SECONDS = 1
 PING_TIMEOUT_SECONDS = 18
 PROBE_TARGET_STATE = {}
+PROBE_DNS_CACHE = {}
+PROBE_DNS_LOCK = threading.Lock()
+PROBE_DNS_TTL_SECONDS = 300
 PROBE_WINDOW_SECONDS = 300
 REPORT_INTERVAL_SECONDS = 15
 PROBE_MONITOR = None
@@ -398,7 +401,42 @@ def command(args):
     try: return subprocess.run(args, text=True, capture_output=True, timeout=4).stdout.strip()
     except Exception: return ""
 
-def ping_target(target):
+def has_global_ipv6():
+    try:
+        with open("/proc/net/if_inet6", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4 or parts[3] != "00":
+                    continue
+                addr = ipaddress.IPv6Address(bytes.fromhex(parts[0]))
+                if addr.is_global:
+                    return True
+    except Exception:
+        return True
+    return False
+
+def resolve_probe_target(target, is_v6):
+    if (is_v6 and ":" in target) or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", target):
+        return target
+    key = (target, bool(is_v6))
+    now = time.monotonic()
+    with PROBE_DNS_LOCK:
+        cached = PROBE_DNS_CACHE.get(key)
+        if cached and now - cached[1] < PROBE_DNS_TTL_SECONDS:
+            return cached[0]
+    family = socket.AF_INET6 if is_v6 else socket.AF_INET
+    try:
+        infos = socket.getaddrinfo(target, None, family, socket.SOCK_DGRAM)
+        if infos:
+            ip = infos[0][4][0]
+            with PROBE_DNS_LOCK:
+                PROBE_DNS_CACHE[key] = (ip, now)
+            return ip
+    except Exception:
+        pass
+    return target
+
+def ping_target(target, slot_sec=None):
     if not shutil.which("ping"):
         return {"target": target, "latency_ms": None, "loss_pct": None, "status": "unavailable", "packets_sent": 0, "packets_received": 0}
     env = dict(os.environ, LC_ALL="C", LANG="C")
@@ -407,8 +445,12 @@ def ping_target(target):
         started_clock = time.monotonic()
         # Do not combine -c with -w: iputils may then send extra packets
         # until the reply count/deadline is reached. Strictly cap sends at -c.
+        is_v6 = (":" in target) or target.lower().startswith("ipv6.")
+        if is_v6 and not has_global_ipv6():
+            return {"target": target, "latency_ms": None, "loss_pct": None, "status": "unavailable", "packets_sent": 0, "packets_received": 0}
+        ping_host = resolve_probe_target(target, is_v6)
         result = subprocess.run(
-            ["ping", "-4", "-n", "-D", "-c", str(PING_COUNT), "-i", str(PING_INTERVAL_SECONDS), "-W", "2", target],
+            ["ping", "-6" if is_v6 else "-4", "-n", "-D", "-c", str(PING_COUNT), "-i", str(PING_INTERVAL_SECONDS), "-W", "2", ping_host],
             text=True, capture_output=True, timeout=PING_TIMEOUT_SECONDS, env=env,
         )
         output = result.stdout + "\n" + result.stderr
@@ -417,8 +459,13 @@ def ping_target(target):
         for sequence, comparison, value in re.findall(r"icmp_seq[= ](\d+)[^\n]*?time([=<])([\d.]+)\s*ms", output):
             replies.setdefault(sequence, float(value) if comparison == "=" else None)
         if not packet_match:
+            with PROBE_DNS_LOCK:
+                PROBE_DNS_CACHE.pop((target, bool(is_v6)), None)
             return {"target": target, "latency_ms": None, "loss_pct": None, "status": "unavailable", "packets_sent": 0, "packets_received": 0}
         sent, received = int(packet_match.group(1)), int(packet_match.group(2))
+        if received == 0:
+            with PROBE_DNS_LOCK:
+                PROBE_DNS_CACHE.pop((target, bool(is_v6)), None)
         if sent <= 0 or received > sent:
             return {"target": target, "latency_ms": None, "loss_pct": None, "status": "unavailable", "packets_sent": 0, "packets_received": 0}
         replies = {sequence: value for sequence, value in replies.items() if 1 <= int(sequence) <= sent and (value is None or math.isfinite(value) and 0 <= value <= 60000)}
@@ -430,21 +477,25 @@ def ping_target(target):
         bases = [float(stamp) - float(rtt) / 1000 - (int(sequence) - 1) * PING_INTERVAL_SECONDS
                  for stamp, sequence, rtt in re.findall(r"^\[([\d.]+)\][^\n]*?icmp_seq[= ](\d+)[^\n]*?time=([\d.]+)\s*ms", output, re.MULTILINE) if sequence in replies and replies[sequence] is not None]
         first_sent_at = statistics.median(bases) if bases else started_at
+        if slot_sec is not None and abs(first_sent_at - (slot_sec + 0.25)) <= 1.5:
+            base_sec = int(slot_sec)
+        else:
+            base_sec = int(first_sent_at)
         can_identify_losses = sent - len(replies) == sent - received
         packet_points = []
         for sequence in range(1, sent + 1):
             rtt = replies.get(str(sequence))
-            packet_points.append([int(first_sent_at + (sequence - 1) * PING_INTERVAL_SECONDS), round(rtt, 1) if rtt is not None else None,
+            packet_points.append([base_sec + (sequence - 1) * PING_INTERVAL_SECONDS, round(rtt, 1) if rtt is not None else None,
                                   0 if str(sequence) in replies else 100 if can_identify_losses else None])
         loss = round((sent - received) * 100.0 / sent, 1)
-        address_match = re.search(r"^PING\s+\S+\s+\((\d+\.\d+\.\d+\.\d+)\)", output, re.MULTILINE)
+        address_match = re.search(r"^PING\s+\S+\s*\((?:[^()]*\()?([0-9a-fA-F:]+)\)", output, re.MULTILINE) if is_v6 else re.search(r"^PING\s+\S+\s+\((\d+\.\d+\.\d+\.\d+)\)", output, re.MULTILINE)
         latency = round(float(statistics.median(samples)), 1) if samples else None
         p95 = round(float(sorted(samples)[max(0, math.ceil(len(samples) * 0.95) - 1)]), 1) if samples else None
         deltas = [abs(samples[index] - samples[index - 1]) for index in range(1, len(samples))]
         jitter = round(float(statistics.fmean(deltas)), 1) if deltas else 0.0 if samples else None
         return {
             "target": target,
-            "target_ip": address_match.group(1) if address_match else target if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", target) else "",
+            "target_ip": address_match.group(1) if address_match else ping_host if (is_v6 and ":" in ping_host) or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ping_host) else "",
             "latency_ms": latency,
             "loss_pct": loss,
             "jitter_ms": jitter,
@@ -520,7 +571,7 @@ def probe_carrier(probe):
 def measure_network_quality(config):
     if not config or not config.get("enabled") or not config.get("probes"):
         return None
-    probes = list(config.get("probes", []))[:3]
+    probes = list(config.get("probes", []))[:4]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as executor:
         results = list(executor.map(lambda probe: probe_carrier({**probe, "continuous": True}), probes))
     return {
@@ -589,16 +640,20 @@ class CarrierProbeSampler:
         self.targets = list(dict.fromkeys(str(target) for target in probe.get("targets", [])[:5] if target))
         self.target = self.targets[0] if self.targets else ""
         self.failures = 0
+        self.unavail_streak = 0
+        self.next_retry_at = 0
         self.pending = collections.deque()
         self.backup = None
         self.backup_index = 0
         self.last_backup = -float("inf")
 
-    def schedule(self, executor, now):
+    def schedule(self, executor, now, slot_sec=None):
+        if self.carrier == "mobile_v6" and now < self.next_retry_at:
+            return
         # Launch on a fixed cadence even while the previous batch waits for
         # missing replies. Bound outstanding work if ping/DNS itself stalls.
         if self.target and len(self.pending) < 3:
-            self.pending.append((executor.submit(ping_target, self.target), self.target, now))
+            self.pending.append((executor.submit(ping_target, self.target, slot_sec), self.target, now))
         alternatives = [target for target in self.targets if target != self.target]
         if self.failures >= 2 and alternatives and self.backup is None and now - self.last_backup >= PING_COUNT:
             target = alternatives[self.backup_index % len(alternatives)]
@@ -614,10 +669,19 @@ class CarrierProbeSampler:
                 probe = dict(future.result())
             except Exception:
                 probe = {"target": target, "status": "unavailable", "packets_sent": 0, "packets_received": 0, "latency_ms": None, "loss_pct": None}
+            sent = probe.get("packets_sent", 0)
             received = probe.get("packets_received", 0)
             probe.setdefault("measured_at", int(time.time()))
             if target == self.target:
                 self.failures = 0 if received else self.failures + 1
+            if self.carrier == "mobile_v6":
+                if sent > 0:
+                    self.unavail_streak = 0
+                    self.next_retry_at = 0
+                else:
+                    self.unavail_streak += 1
+                    if self.unavail_streak >= max(6, len(self.targets) + 3):
+                        self.next_retry_at = now + 60
             start = probe.pop("_started_clock", started)
             end = probe.pop("_ended_clock", now)
             probe.update(carrier=self.carrier, targets_tested=1, responsive_targets=1 if received else 0)
@@ -634,6 +698,8 @@ class CarrierProbeSampler:
             if self.target == expected_target and self.failures >= 3 and replacement.get("packets_received", 0) > 0:
                 self.target = replacement["target"]
                 self.failures = 0
+                self.unavail_streak = 0
+                self.next_retry_at = 0
         return batches
 
     def cancel(self):
@@ -667,20 +733,22 @@ class NetworkProbeMonitor:
                 self.thread.start()
 
     def run(self):
-        samplers, active_generation, next_tick = [], -1, 0
+        samplers, active_generation, next_wall_tick = [], -1, None
+        step = PING_COUNT * PING_INTERVAL_SECONDS
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             while True:
                 self.wake.clear()
                 with self.lock:
                     config, generation = self.config, self.generation
                 enabled = config and config.get("enabled")
+                wall_now = time.time()
                 if generation != active_generation:
                     for sampler in samplers: sampler.cancel()
-                    samplers = [CarrierProbeSampler(probe) for probe in list(config.get("probes", []))[:3]] if enabled else []
+                    samplers = [CarrierProbeSampler(probe) for probe in list(config.get("probes", []))[:4]] if enabled else []
                     active_generation = generation
-                    # Stay away from a wall-second boundary so process startup
-                    # jitter does not split otherwise regular sends across cells.
-                    next_tick = time.monotonic() + ((0.25 - time.time() % 1) % 1)
+                    # Anchor to wall-clock seconds at +0.25s so monotonic/wall
+                    # clock drift never splits regular batches across cells.
+                    next_wall_tick = math.floor(wall_now) + 1
                 now = time.monotonic()
                 for sampler in samplers:
                     batches = sampler.poll(now)
@@ -690,10 +758,15 @@ class NetworkProbeMonitor:
                                 window = self.batches.setdefault(sampler.carrier, collections.deque(maxlen=90))
                                 window.extend(batches)
                                 self.measured_at = int(time.time())
-                if enabled and now >= next_tick:
-                    for sampler in samplers: sampler.schedule(executor, now)
-                    next_tick += PING_COUNT * PING_INTERVAL_SECONDS
-                    if next_tick <= now: next_tick = now + PING_COUNT * PING_INTERVAL_SECONDS
+                if enabled:
+                    if next_wall_tick is None or abs(wall_now - next_wall_tick) > step * 2:
+                        next_wall_tick = math.floor(wall_now) + 1
+                    if wall_now >= next_wall_tick + 0.25:
+                        slot_sec = int(next_wall_tick)
+                        for sampler in samplers: sampler.schedule(executor, now, slot_sec)
+                        next_wall_tick += step
+                        if next_wall_tick + 0.25 <= wall_now:
+                            next_wall_tick = math.floor(wall_now) + 1
                 self.wake.wait(0.1 if enabled else 5)
 
     def snapshot(self):
@@ -911,15 +984,35 @@ cat > "$UPDATE_APP_TMP" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 APP="/usr/local/bin/ejectors-vps-agent"
-URL="https://raw.githubusercontent.com/yan9jx/singbox-tool/main/vps-status-agent.sh"
+CONF="/etc/ejectors-vps-agent.conf"
+DASHBOARD_URL=""
+if [[ -r "$CONF" ]]; then
+  DASHBOARD_URL="$(sed -n "s/^DASHBOARD_URL=['\"]\?\([^'\"]*\)['\"]\?$/\1/p" "$CONF" | head -n1)"
+fi
+PRIMARY_URL=""
+if [[ -n "$DASHBOARD_URL" ]]; then
+  PRIMARY_URL="${DASHBOARD_URL%/}/agent.sh"
+fi
+FALLBACK_URL="https://raw.githubusercontent.com/yan9jx/singbox-tool/main/vps-status-agent.sh"
 tmp="$(mktemp /tmp/ejectors-agent-update.XXXXXX.sh)"
 trap 'rm -f "$tmp"' EXIT
-python3 - "$URL?ts=$(date +%s)" "$tmp" <<'PY'
+python3 - "$tmp" "$PRIMARY_URL" "$FALLBACK_URL" <<'PY'
 import sys, time, urllib.request
-url = sys.argv[1] + ("&" if "?" in sys.argv[1] else "?") + "update=" + str(time.time_ns())
-req = urllib.request.Request(url, headers={"User-Agent": "ejectors-vps-agent-updater", "Cache-Control": "no-cache"})
-with urllib.request.urlopen(req, timeout=30) as response, open(sys.argv[2], "wb") as output:
-    output.write(response.read())
+dest = sys.argv[1]
+urls = [u for u in sys.argv[2:] if u]
+last_err = None
+for base in urls:
+    url = base + ("&" if "?" in base else "?") + "ts=" + str(int(time.time())) + "&update=" + str(time.time_ns())
+    req = urllib.request.Request(url, headers={"User-Agent": "ejectors-vps-agent-updater", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response, open(dest, "wb") as output:
+            data = response.read()
+            if b"VERSION = " in data:
+                output.write(data)
+                sys.exit(0)
+    except Exception as exc:
+        last_err = exc
+raise SystemExit(f"下载更新脚本失败: {last_err}")
 PY
 current="$("$APP" --version 2>/dev/null || echo 0)"
 remote="$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' "$tmp" | head -n1)"
