@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# VLESS + XHTTP + TLS 独立安装脚本，适用于 Debian/Ubuntu。
+# 纯 IPv6 / 双栈 VLESS + XHTTP + TLS 独立安装脚本（生产级基线版），适用于 Debian/Ubuntu。
 # 公网 TCP/443 由 shared-caddy 持有，可与云盘/File Browser、NaiveProxy 或其他反代站点共享。
-# Xray 只监听 127.0.0.1 本地端口。
+# Xray 只监听 127.0.0.1 本地端口，集成差异化本地静态伪装站、h2c 零缓冲反代、
+# 随机受信任头、UseIPv4v6 出站、每日核心自动更新、nftables+MSS 1280 防火墙、
+# 深度 TCP/BBR 调优、journald 限额、fail2ban 与 SSH 仅密钥加固。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="v2.9-ipv6"
+SCRIPT_VERSION="v3.0-ipv6"
 XRAY_ROOT="/opt/xray-xhttp"
 XRAY_BIN="$XRAY_ROOT/xray"
 XRAY_DIR="/etc/xray-xhttp"
 XRAY_CONFIG="$XRAY_DIR/config.json"
 XRAY_INFO="$XRAY_DIR/node-info.env"
+XRAY_HEALTH="$XRAY_DIR/update-health.json"
 XRAY_SERVICE="/etc/systemd/system/xray-xhttp.service"
+XRAY_UPDATER="/usr/local/sbin/xray-xhttp-stable-update.py"
+XRAY_UPDATE_SERVICE="/etc/systemd/system/xray-xhttp-update.service"
+XRAY_UPDATE_TIMER="/etc/systemd/system/xray-xhttp-update.timer"
 CADDY_BIN="/usr/local/bin/caddy-naive"
 CADDY_DIR="/etc/caddy-naive"
 CADDYFILE="$CADDY_DIR/Caddyfile"
@@ -24,6 +30,9 @@ CADDY_DATA_DIR="${CADDY_STATE_DIR}/data"
 CADDY_CONFIG_DIR="${CADDY_STATE_DIR}/config"
 CADDY_RELEASE_API="https://api.github.com/repos/klzgrad/forwardproxy/releases/latest"
 CADDY_RELEASE_ASSET="caddy-forwardproxy-naive.tar.xz"
+DEFAULT_STATIC_SITE_DIR="/var/www/site"
+FW_SCRIPT="/usr/local/sbin/ej-firewall.sh"
+FW_SERVICE="/etc/systemd/system/ej-firewall.service"
 LOCAL_PORT_BASE=10001
 DEFAULT_DASHBOARD_URL="${DEFAULT_DASHBOARD_URL:-}"
 DASHBOARD_AGENT_CONF="${DASHBOARD_AGENT_CONF:-/etc/ejectors-vps-agent.conf}"
@@ -32,6 +41,7 @@ SUBSCRIPTION_INFO_FILE="$XRAY_DIR/subscription.env"
 die() { echo "错误：$*" >&2; exit 1; }
 require_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行。"; command -v systemctl >/dev/null || die "当前系统需要支持 systemd。"; }
 confirm_yes() { local answer; read -r -p "$1 [Y/n]: " answer; [[ -z "$answer" || "$answer" =~ ^[Yy]$ ]]; }
+confirm_no() { local answer; read -r -p "$1 [y/N]: " answer; [[ "$answer" =~ ^[Yy]$ ]]; }
 json_escape() {
   local value="${1//\\/\\\\}"
   value="${value//\"/\\\"}"
@@ -60,15 +70,29 @@ valid_domain() {
 install_deps() {
   command -v apt-get >/dev/null 2>&1 || die "仅支持 Debian/Ubuntu（apt-get）。"
   local missing=() cmd
-  for cmd in curl unzip openssl qrencode getent ss jq tar xz sha256sum; do
+  for cmd in curl unzip openssl qrencode getent ss jq tar xz sha256sum python3 nft fail2ban-client; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
   (( ${#missing[@]} == 0 )) && return
   apt-get update -y
-  DEBIAN_FRONTEND=noninteractive apt-get install -y curl unzip openssl qrencode ca-certificates iproute2 libc-bin tzdata jq xz-utils tar coreutils
+  DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    curl unzip openssl qrencode ca-certificates iproute2 libc-bin tzdata jq xz-utils tar coreutils python3 nftables fail2ban
 }
 
 public_ipv4() { curl -4fsS --max-time 10 https://api.ipify.org 2>/dev/null || true; }
+
+detect_ssh_ports() {
+  local ports
+  ports="$(ss -H -lntp 2>/dev/null | awk '/sshd/ { split($4, a, ":"); p=a[length(a)]; if (p ~ /^[0-9]+$/) print p }' | sort -nu)"
+  if [[ -z "$ports" ]]; then
+    ports="$(grep -hE '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2}' | sort -nu || true)"
+  fi
+  if [[ -z "$ports" ]]; then
+    echo "22"
+  else
+    printf '%s\n' "$ports"
+  fi
+}
 
 configure_china_time() {
   echo
@@ -87,36 +111,965 @@ configure_china_time() {
   echo "当前时区：${timezone:-未知}；自动对时：${synchronized:-未知}"
 }
 
-configure_bbr() {
-  local current available bbr_file="/etc/sysctl.d/99-xray-xhttp-bbr.conf"
+configure_bbr_and_tuning() {
+  local current available
+  local proxy_file="/etc/sysctl.d/zz-ej-proxy-tuning.conf"
+  local recovery_file="/etc/sysctl.d/99-ej-tcp-recovery.conf"
   current="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "未知")"
 
   echo
   echo "当前 TCP 拥塞控制算法：$current"
-  if ! confirm_yes "是否安装 / 启用 BBR + FQ？"; then
-    echo "已跳过 BBR 设置。"
+  if ! confirm_yes "是否应用完整代理内核调优（BBR+FQ、16MB 缓冲、IPv6 乱序容忍、15-25s 快速断线恢复）？"; then
+    echo "已跳过内核调优。"
     return
   fi
 
   modprobe tcp_bbr 2>/dev/null || true
   available="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)"
   if ! grep -qw bbr <<<"$available"; then
-    echo "警告：当前内核不支持 BBR，已跳过，不影响 XHTTP 节点安装。"
+    echo "警告：当前内核不支持 BBR，跳过 BBR 启用，其余 TCP 参数继续按支持情况生效。"
+  fi
+
+  cat >"$proxy_file" <<'EOF'
+# Unified proxy node TCP/BBR tuning (loads after local.conf)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 4294967295
+net.ipv4.tcp_mtu_probing = 0
+net.ipv4.tcp_fastopen = 3
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 262144 16777216
+net.ipv4.tcp_wmem = 4096 262144 16777216
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_reordering = 12
+net.ipv4.tcp_mem = 32768 49152 65536
+net.netfilter.nf_conntrack_max = 65536
+EOF
+
+  cat >"$recovery_file" <<'EOF'
+# Fast dead-connection recovery tuning (15-25s target)
+net.ipv4.tcp_retries2 = 5
+net.ipv4.tcp_orphan_retries = 3
+net.ipv4.tcp_fin_timeout = 20
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 3
+EOF
+
+  sysctl --system >/dev/null 2>&1 || true
+  echo "内核调优已生效：cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)，qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)，reordering=$(sysctl -n net.ipv4.tcp_reordering 2>/dev/null || echo 未知)，retries2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null || echo 未知)"
+}
+
+configure_journald_limit() {
+  mkdir -p /etc/systemd/journald.conf.d
+  cat >/etc/systemd/journald.conf.d/99-limit.conf <<'EOF'
+[Journal]
+SystemMaxUse=100M
+MaxRetentionSec=14day
+EOF
+  systemctl restart systemd-journald 2>/dev/null || true
+  echo "journald 日志限额已设置：100M / 14day"
+}
+
+configure_fail2ban() {
+  if ! command -v fail2ban-client >/dev/null 2>&1; then
+    echo "警告：未安装 fail2ban，已跳过。"
+    return
+  fi
+  local ssh_ports_csv
+  ssh_ports_csv="$(detect_ssh_ports | paste -sd, -)"
+  cat >/etc/fail2ban/jail.local <<EOF
+[sshd]
+enabled = true
+port = ${ssh_ports_csv}
+backend = systemd
+maxretry = 5
+findtime = 1m
+bantime = 1h
+EOF
+  systemctl enable --now fail2ban >/dev/null 2>&1 || true
+  systemctl restart fail2ban >/dev/null 2>&1 || true
+  echo "fail2ban SSH 防护已启用（监控端口：${ssh_ports_csv}）"
+}
+
+configure_firewall() {
+  if ! command -v nft >/dev/null 2>&1; then
+    echo "警告：未安装 nftables，已跳过防火墙与 MSS 钳制。"
+    return
+  fi
+  local ssh_ports tcp_ports_csv
+  ssh_ports="$(detect_ssh_ports)"
+  tcp_ports_csv="$(printf '%s\n443\n' "$ssh_ports" | sort -nu | paste -sd, - | sed 's/,/, /g')"
+
+  echo
+  if ! confirm_yes "是否启用 nftables 入站白名单防火墙（放行 TCP ${tcp_ports_csv} + ICMP）与 443 端口 MSS<=1280 钳制？"; then
+    echo "已跳过防火墙配置。"
     return
   fi
 
-  cat >"$bbr_file" <<EOF
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
+  cat >"$FW_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+nft -f - <<'NFT'
+table inet ej_fw
+delete table inet ej_fw
+table inet ej_fw {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        udp dport { 68, 546 } accept
+        tcp dport { ${tcp_ports_csv} } accept
+    }
+}
+table inet ej_mss
+delete table inet ej_mss
+table inet ej_mss {
+    chain clamp_in {
+        type filter hook input priority mangle; policy accept;
+        tcp dport 443 tcp flags syn / syn,rst tcp option maxseg size > 1280 tcp option maxseg size set 1280 counter
+    }
+    chain clamp_out {
+        type filter hook output priority mangle; policy accept;
+        tcp sport 443 tcp flags syn / syn,rst tcp option maxseg size > 1280 tcp option maxseg size set 1280 counter
+    }
+}
+NFT
+EOF
+  chmod 700 "$FW_SCRIPT"
+
+  cat >"$FW_SERVICE" <<EOF
+[Unit]
+Description=Ejectors inbound nftables whitelist and 443 MSS clamping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${FW_SCRIPT}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now ej-firewall.service >/dev/null
+  echo "nftables 防火墙与 443 MSS<=1280 钳制已生效（TCP 白名单：${tcp_ports_csv}）。"
+}
+
+configure_ssh_hardening() {
+  local has_key=false f
+  for f in /root/.ssh/authorized_keys /etc/ssh/authorized_keys_root /home/*/.ssh/authorized_keys; do
+    if [[ -s "$f" ]] && grep -qE '^(from=.* )?ssh-(ed25519|rsa|ecdsa)|sk-ssh-' "$f" 2>/dev/null; then
+      has_key=true
+      break
+    fi
+  done
+  if [[ "$has_key" != "true" ]]; then
+    echo "提示：未检测到已安装的 SSH 公钥，为防锁机自动跳过 SSH 禁密码加固。"
+    return
+  fi
+  echo
+  if ! confirm_yes "检测到已配置 SSH 公钥，是否加固 SSH（关闭密码登录，仅允许密钥登录）？"; then
+    echo "已跳过 SSH 禁密码加固。"
+    return
+  fi
+  mkdir -p /etc/ssh/sshd_config.d
+  cat >/etc/ssh/sshd_config.d/99-ej-hardening.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+EOF
+  if sshd -t 2>/dev/null; then
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    echo "SSH 已加固为仅密钥登录。"
+  else
+    rm -f /etc/ssh/sshd_config.d/99-ej-hardening.conf
+    echo "警告：sshd 配置校验未通过，已回滚 SSH 加固，原配置未改动。"
+  fi
+}
+
+generate_unique_static_site() {
+  local site_dir="$1" domain="$2"
+  local salt
+  salt="$(openssl rand -hex 8)"
+  install -d -m 755 "$site_dir"
+  python3 - "$site_dir" "$domain" "$salt" <<'PY'
+import base64
+import datetime as dt
+import hashlib
+import random
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+site_dir = Path(sys.argv[1])
+domain = sys.argv[2]
+salt = sys.argv[3]
+
+seed_int = int(hashlib.sha256(f"{domain}:{salt}".encode()).hexdigest()[:16], 16)
+rng = random.Random(seed_int)
+
+THEMES = [
+    {
+        "brand": "Meridian Acoustics Notes",
+        "tagline": "Impulse response measurements & passive filter workbooks",
+        "bg": "#f7f6f2", "card": "#ffffff", "fg": "#1e2329", "muted": "#5c646d", "accent": "#2c5f63", "border": "#e2dfd7",
+        "font": "'Georgia', 'Times New Roman', serif",
+        "pages": [
+            ("hall-decay.html", "Room Decay & RT60 Calibration", "Reverberation decay curves captured with an omnidirectional condenser microphone across octave bands from 125 Hz to 8 kHz."),
+            ("zdf-filters.html", "Zero-Delay Feedback Ladder Topology", "Discretized analog ladder notes comparing trapezoidal integration error against matched-Z pole placement at 48 kHz."),
+        ],
+        "lead": "Field notes on small-room modal damping, passive crossover phase alignment, and repeatable sweep measurement rigs.",
+        "rows": [("Sweep Length", "4.096 s log-sine"), ("Sample Rate", "48 kHz / 24-bit"), ("Noise Floor", "-94.2 dBFS"), ("Window", "Tukey 0.15")],
+    },
+    {
+        "brand": "Solstice Photometry Archive",
+        "tagline": "Backyard variable star differential aperture logs",
+        "bg": "#0f141b", "card": "#171f2a", "fg": "#e6edf3", "muted": "#8b98a9", "accent": "#58a6ff", "border": "#263242",
+        "font": "system-ui, -apple-system, 'Segoe UI', sans-serif",
+        "pages": [
+            ("extinction-fit.html", "Airmass Extinction Coefficients", "Nightly Bouguer line regressions in Johnson V and Cousins R bands measured between airmass 1.08 and 2.35."),
+            ("flat-vignette.html", "Twilight Sky Flat Normalization", "Median-combined twilight frames documenting optical vignetting stability across filter wheel rotations."),
+        ],
+        "lead": "Unfiltered aperture photometry tables, dark-current drift notes, and comparison star checklists from a 102 mm refractor.",
+        "rows": [("Aperture", "102 mm f/7"), ("Sensor Temp", "-10.0 C"), ("Pixel Scale", "1.08 arcsec/px"), ("Cadence", "120 s")],
+    },
+    {
+        "brand": "Kurobe Herbarium Index",
+        "tagline": "Pressed alpine bryophyte & fern voucher notes",
+        "bg": "#f4f7f3", "card": "#ffffff", "fg": "#1c2820", "muted": "#536358", "accent": "#2d6a4f", "border": "#d8e2d6",
+        "font": "'Segoe UI', 'Helvetica Neue', Arial, sans-serif",
+        "pages": [
+            ("drying-press.html", "Corrugated Press Ventilation Notes", "Comparing blotter paper exchange schedules for high-moisture subalpine moss collections."),
+            ("label-schema.html", "Voucher Accession Numbering", "Compact elevation, substrate, and collector metadata conventions for archival linen rag cards."),
+        ],
+        "lead": "Cataloging procedures, archival mounting adhesives, and seasonal field collection indices for temperate woodland flora.",
+        "rows": [("Elevation Band", "640-1850 m"), ("Paper Stock", "100% cotton rag"), ("Humidity Target", "42% RH"), ("Cabinet Temp", "19.5 C")],
+    },
+    {
+        "brand": "Kiln & Ash Glaze Notebook",
+        "tagline": "Cone 10 reduction stoneware firing logs",
+        "bg": "#faf5ef", "card": "#fffdf9", "fg": "#2b211b", "muted": "#6e5d52", "accent": "#9c4a2d", "border": "#e8ddd1",
+        "font": "'Palatino Linotype', 'Book Antiqua', Palatino, serif",
+        "pages": [
+            ("feldspar-tests.html", "Potash vs. Soda Feldspar Melt Flow", "Line-blend tiles tracking craze resistance and iron-speckle suspension between 1265 C and 1295 C."),
+            ("soak-schedule.html", "Cooling Hold & Micro-Crystal Growth", "Documenting matte surface development under 45-minute holds during downward ramps through 1080 C."),
+        ],
+        "lead": "Empirical triaxial blend records, thermocouple offset calibrations, and raw wood-ash washing batches.",
+        "rows": [("Peak Cone", "Orton 10"), ("Atmosphere", "0.65 O2 reduction"), ("Ramp Rate", "60 C/hr final"), ("Hold", "30 min")],
+    },
+    {
+        "brand": "Pelagic Drift Telemetry",
+        "tagline": "Surface drifter buoy calibration & salinity logs",
+        "bg": "#f0f5f9", "card": "#ffffff", "fg": "#152536", "muted": "#52677c", "accent": "#0e6ba8", "border": "#d4e1ec",
+        "font": "system-ui, -apple-system, 'Roboto', sans-serif",
+        "pages": [
+            ("drift-log.html", "Drogue Slip & Windage Notes", "Estimating downwind slip ratios for holey-sock drogues centered at 15 meters under Beaufort 4-6 conditions."),
+            ("methodology.html", "Thermistor Drift Verification", "Pre-deployment ice-bath and triple-point reference offsets logged prior to coastal release."),
+        ],
+        "lead": "Reference summaries for surface current drifters, battery voltage curves, and post-recovery biofouling inspections.",
+        "rows": [("Drogue Depth", "15.0 m"), ("Fix Interval", "30 min"), ("Temp Precision", "+/- 0.02 C"), ("Hull", "HDPE 320 mm")],
+    },
+    {
+        "brand": "Baseline & Measure Studio",
+        "tagline": "Editorial grid ratios and optical margin studies",
+        "bg": "#ffffff", "card": "#f8f9fa", "fg": "#141414", "muted": "#60646c", "accent": "#4338ca", "border": "#e5e7eb",
+        "font": "'Inter', system-ui, -apple-system, sans-serif",
+        "pages": [
+            ("leading-ratios.html", "Line Height vs. Measure Length", "Readability comparisons for 62-74 character column widths across serif and grotesque text faces."),
+            ("tabular-figures.html", "Tabular Numerals in Dense Tables", "Spacing consistency notes for financial schedules, timestamp columns, and narrow viewport wrapping."),
+        ],
+        "lead": "Working notes on typographic scale, optical kerning pairs, and print-to-screen baseline rhythm.",
+        "rows": [("Base Size", "16 px"), ("Line Height", "1.62"), ("Max Measure", "68 ch"), ("Grid Step", "8 px")],
+    },
+    {
+        "brand": "Strata Core Sampling Log",
+        "tagline": "Sedimentary thin-section & grain-size workbook",
+        "bg": "#f5f4f0", "card": "#fdfcf9", "fg": "#22201d", "muted": "#666159", "accent": "#7c5c36", "border": "#dfdcd3",
+        "font": "ui-monospace, 'Cascadia Mono', 'SFMono-Regular', monospace",
+        "pages": [
+            ("sieve-curves.html", "Cumulative Grain-Size Distribution", "Dry-sieved phi-scale percentiles and Folk-Ward sorting indices across alluvial terrace samples."),
+            ("thin-section.html", "Epoxy Impregnation & Polishing", "Vacuum impregnation timing and 30-micron quartz interference color checkpoints."),
+        ],
+        "lead": "Field logging conventions for unconsolidated core intervals, Munsell color indexing, and carbonate fizz tests.",
+        "rows": [("Core Diameter", "50 mm"), ("Section Thick", "30 um"), ("Sieve Mesh", "63-2000 um"), ("Oven Dry", "105 C / 24h")],
+    },
+    {
+        "brand": "Timber Joinery Reference",
+        "tagline": "Seasonal moisture movement & mortise tolerances",
+        "bg": "#f6f3ee", "card": "#fffefb", "fg": "#241d16", "muted": "#6b5f52", "accent": "#6b4f2c", "border": "#e3dbd0",
+        "font": "'Cambria', 'Georgia', serif",
+        "pages": [
+            ("emc-tables.html", "Equilibrium Moisture Movement", "Tangential vs. radial shrinkage calculations for air-dried white oak and cherry boards across seasonal swings."),
+            ("tenon-fit.html", "Drawbored Mortise Offsets", "Testing 1.2 mm and 1.8 mm peg offsets in riven ash pins for frame-and-panel assemblies."),
+        ],
+        "lead": "Workshop notes on hand-plane iron camber, hide-glue open times, and seasonal panel expansion clearances.",
+        "rows": [("Shop RH", "45-55%"), ("Target MC", "8.5%"), ("Pin Offset", "1.5 mm"), ("Blade Bevel", "25 deg")],
+    },
+]
+
+theme = THEMES[rng.randrange(len(THEMES))]
+station_code = f"{hashlib.sha256((domain + salt).encode()).hexdigest()[:6].upper()}"
+year = dt.datetime.now(dt.timezone.utc).year
+updated = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+# Remove previous generated html/css files cleanly while leaving unexpected subdirs untouched
+for old in site_dir.glob("*.html"):
+    old.unlink(missing_ok=True)
+(site_dir / "style.css").unlink(missing_ok=True)
+
+# Build a tiny valid 16x16 PNG-in-ICO favicon with unique theme accent color
+acc = theme["accent"].lstrip("#")
+r, g, b = int(acc[0:2], 16), int(acc[2:4], 16), int(acc[4:6], 16)
+bg_hex = theme["bg"].lstrip("#")
+br, bgc, bb = int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16)
+
+def make_png_16():
+    raw = bytearray()
+    for y in range(16):
+        raw.append(0)
+        for x in range(16):
+            border = x in (0, 15) or y in (0, 15)
+            inner = 4 <= x <= 11 and 4 <= y <= 11 and ((x + y + (seed_int & 3)) % 2 == 0 or (5 <= x <= 10 and 5 <= y <= 10))
+            if border or inner:
+                raw.extend((r, g, b, 255))
+            else:
+                raw.extend((br, bgc, bb, 255))
+    def chunk(ctype, data):
+        c = ctype + data
+        return struct.pack("!I", len(data)) + c + struct.pack("!I", zlib.crc32(c) & 0xffffffff)
+    ihdr = struct.pack("!IIBBBBB", 16, 16, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+
+png_bytes = make_png_16()
+ico_header = struct.pack("<HHH", 0, 1, 1)
+ico_entry = struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(png_bytes), 22)
+(site_dir / "favicon.ico").write_bytes(ico_header + ico_entry + png_bytes)
+
+max_w = rng.choice(["740px", "780px", "820px", "860px"])
+radius = rng.choice(["6px", "8px", "10px", "12px"])
+css = f""":root {{
+  --bg: {theme['bg']};
+  --card: {theme['card']};
+  --fg: {theme['fg']};
+  --muted: {theme['muted']};
+  --accent: {theme['accent']};
+  --border: {theme['border']};
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: {theme['font']};
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}}
+.wrap {{
+  max-width: {max_w};
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 3.5rem;
+}}
+header {{
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.75rem;
+}}
+header .kicker {{
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0 0 0.35rem;
+}}
+header h1 {{
+  margin: 0;
+  font-size: 1.65rem;
+  line-height: 1.25;
+}}
+header p {{
+  margin: 0.45rem 0 0;
+  color: var(--muted);
+  font-size: 0.95rem;
+}}
+nav {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+  font-size: 0.9rem;
+}}
+a {{
+  color: var(--accent);
+  text-decoration: none;
+}}
+a:hover {{
+  text-decoration: underline;
+}}
+.card {{
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: {radius};
+  padding: 1.25rem 1.4rem;
+  margin-bottom: 1.15rem;
+}}
+.card h2 {{
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}}
+table {{
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92rem;
+}}
+td {{
+  padding: 0.5rem 0.25rem;
+  border-bottom: 1px solid var(--border);
+}}
+td:first-child {{
+  color: var(--muted);
+  width: 42%;
+}}
+footer {{
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.82rem;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}}
+"""
+(site_dir / "style.css").write_text(css, encoding="utf-8")
+
+nav_links = ['<a href="/">Overview</a>'] + [f'<a href="/{fname}">{title.split()[0]}</a>' for fname, title, _ in theme["pages"]]
+nav_html = "\n      ".join(nav_links)
+
+def wrap_page(page_title, body_html):
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{page_title} — {theme['brand']}</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <p class="kicker">Archive {station_code}</p>
+      <h1>{theme['brand']}</h1>
+      <p>{theme['tagline']}</p>
+      <nav>
+      {nav_html}
+      </nav>
+    </header>
+    <main>
+{body_html}
+    </main>
+    <footer>
+      <span>&copy; {year} {theme['brand']}</span>
+      <span>Revision {updated} &middot; Ref {station_code}</span>
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+rows_html = "\n".join(f"          <tr><td>{k}</td><td>{v}</td></tr>" for k, v in theme["rows"])
+articles_html = "\n".join(
+    f'      <article class="card"><h2><a href="/{fname}">{title}</a></h2><p>{summary}</p></article>'
+    for fname, title, summary in theme["pages"]
+)
+index_body = f"""      <section class="card">
+        <h2>Scope</h2>
+        <p>{theme['lead']}</p>
+      </section>
+{articles_html}
+      <section class="card">
+        <h2>Reference Parameters</h2>
+        <table>
+{rows_html}
+        </table>
+      </section>"""
+(site_dir / "index.html").write_text(wrap_page("Overview", index_body), encoding="utf-8")
+
+for idx, (fname, title, summary) in enumerate(theme["pages"], 1):
+    batch_id = f"{station_code}-{idx:02d}-{rng.randint(100, 999)}"
+    detail_body = f"""      <article class="card">
+        <h2>{title}</h2>
+        <p>{summary}</p>
+        <p>Batch identifier <strong>{batch_id}</strong> recorded under standard reference conditions. All raw readings are archived offline before summary tabulation.</p>
+        <p><a href="/">&larr; Return to Overview</a></p>
+      </article>"""
+    (site_dir / fname).write_text(wrap_page(title, detail_body), encoding="utf-8")
+
+not_found_body = """      <section class="card">
+        <h2>404 — Document Not Found</h2>
+        <p>The requested archive note does not exist on this host.</p>
+        <p><a href="/">&larr; Return to Overview</a></p>
+      </section>"""
+(site_dir / "404.html").write_text(wrap_page("404", not_found_body), encoding="utf-8")
+(site_dir / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+
+print(f"STATIC_SITE_READY theme={theme['brand']!r} ref={station_code} dir={site_dir}")
+PY
+  if id "$CADDY_SERVICE_USER" >/dev/null 2>&1; then
+    chown -R root:"$CADDY_SERVICE_USER" "$site_dir"
+  fi
+  find "$site_dir" -type d -exec chmod 755 {} +
+  find "$site_dir" -type f -exec chmod 644 {} +
+}
+
+install_auto_updater() {
+  local domain="$1"
+  mkdir -p "$XRAY_DIR" /var/lib/xray-xhttp-update
+  chmod 700 /var/lib/xray-xhttp-update
+
+  cat >"$XRAY_HEALTH" <<EOF
+{
+  "serverName": "$(json_escape "$domain")",
+  "tlsPort": 443,
+  "checks": [
+    {
+      "url": "https://www.gstatic.com/generate_204",
+      "status": 204
+    },
+    {
+      "url": "https://www.cloudflare.com/cdn-cgi/trace",
+      "status": 200
+    }
+  ]
+}
+EOF
+  chmod 600 "$XRAY_HEALTH"
+
+  cat >"$XRAY_UPDATER" <<'__XRAY_UPDATER_PY__'
+#!/usr/bin/python3
+"""Update this standalone XHTTP core from official stable Xray releases."""
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+BINARY = Path(os.environ.get('XRAY_BINARY', '/opt/xray-xhttp/xray'))
+CONFIG = Path(os.environ.get('XRAY_CONFIG', '/etc/xray-xhttp/config.json'))
+HEALTH = Path(os.environ.get('XRAY_HEALTH', '/etc/xray-xhttp/update-health.json'))
+STATE = Path(os.environ.get('XRAY_STATE', '/var/lib/xray-xhttp-update'))
+SERVICE = os.environ.get('XRAY_SERVICE', 'xray-xhttp.service')
+API = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest'
+ASSETS = {'x86_64': 'Xray-linux-64.zip', 'aarch64': 'Xray-linux-arm64-v8a.zip'}
+MAX_BYTES = 150 * 1024 * 1024
+
+
+class UpdateError(Exception):
+    pass
+
+
+def log(message):
+    print(f'[{dt.datetime.now(dt.timezone.utc).isoformat()}] {message}', flush=True)
+
+
+def sha(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def write_json(path, value):
+    stage = path.with_name(path.name + '.next')
+    with open(stage, 'w', encoding='utf-8') as stream:
+        os.chmod(stage, 0o600)
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stage, path)
+
+
+def run(args, timeout=30):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def core_version(path):
+    result = run([str(path), 'version'], timeout=10)
+    match = re.search(r'^Xray (\d+\.\d+\.\d+)(?:\s|$)', result.stdout)
+    if result.returncode or not match:
+        raise UpdateError('Cannot read the installed/candidate core version')
+    return match.group(1)
+
+
+def version_tuple(version):
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise UpdateError('Unsupported stable version format')
+    return tuple(int(part) for part in version.split('.'))
+
+
+def request(url, limit):
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'xray-xhttp-stable-update',
+        'Accept': 'application/vnd.github+json' if url == API else 'application/octet-stream',
+    })
+    last = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=40) as response:
+                payload = response.read(limit + 1)
+                if len(payload) > limit:
+                    raise UpdateError('Official response exceeded the size limit')
+                return payload
+        except UpdateError:
+            raise
+        except (OSError, TimeoutError) as error:
+            last = error
+            if attempt < 2:
+                time.sleep(2)
+    raise UpdateError('Official GitHub request failed; installed core unchanged') from last
+
+
+def release_info(data, machine):
+    if data.get('draft') is not False or data.get('prerelease') is not False:
+        raise UpdateError('Draft/prerelease rejected')
+    tag = data.get('tag_name', '')
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        raise UpdateError('Non-stable release tag rejected')
+    name = ASSETS.get(machine)
+    if not name:
+        raise UpdateError('Unsupported CPU architecture')
+    asset = next((a for a in data.get('assets', []) if a.get('name') == name), None)
+    if not asset:
+        raise UpdateError('Official release has no matching core asset')
+    expected_url = f'https://github.com/XTLS/Xray-core/releases/download/{tag}/{name}'
+    if asset.get('browser_download_url') != expected_url:
+        raise UpdateError('Unexpected core download URL rejected')
+    if not 0 < asset.get('size', 0) <= MAX_BYTES:
+        raise UpdateError('Invalid release asset size')
+    digest = asset.get('digest')
+    if digest is not None and not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise UpdateError('Unsupported release digest')
+    return {'version': tag[1:], 'url': expected_url, 'digest': digest, 'size': asset['size']}
+
+
+def download_candidate(release, work):
+    archive = work / 'core.zip'
+    archive.write_bytes(request(release['url'], MAX_BYTES))
+    if archive.stat().st_size != release['size']:
+        raise UpdateError('Core archive size mismatch')
+    actual = sha(archive)
+    if release['digest'] and release['digest'] != 'sha256:' + actual:
+        raise UpdateError('GitHub release SHA-256 mismatch')
+    dgst = request(release['url'] + '.dgst', 16384).decode('ascii')
+    match = re.search(r'(?mi)^SHA(?:2-256|256)\s*=\s*([0-9a-f]{64})\s*$', dgst)
+    if not match or match.group(1).lower() != actual:
+        raise UpdateError('Official .dgst SHA-256 mismatch')
+    with zipfile.ZipFile(archive) as bundle:
+        entry = bundle.getinfo('xray')
+        if entry.is_dir() or entry.file_size > MAX_BYTES:
+            raise UpdateError('Invalid executable in the release archive')
+        candidate = work / 'xray'
+        with bundle.open(entry) as source, open(candidate, 'wb') as destination:
+            shutil.copyfileobj(source, destination)
+            destination.flush()
+            os.fsync(destination.fileno())
+    candidate.chmod(0o755)
+    if core_version(candidate) != release['version']:
+        raise UpdateError('Candidate executable does not match the stable release')
+    return candidate
+
+
+def validate_config(candidate):
+    result = run([str(candidate), 'run', '-test', '-c', str(CONFIG)])
+    if result.returncode:
+        # Do not publish configuration fragments or credentials in the journal.
+        raise UpdateError('New core rejected the existing configuration; no replacement made')
+
+
+def active():
+    return run(['systemctl', 'is-active', '--quiet', SERVICE]).returncode == 0
+
+
+def restart():
+    if run(['systemctl', 'restart', SERVICE], timeout=35).returncode:
+        raise UpdateError('Core service restart failed')
+
+
+def client_encryption(decryption):
+    if decryption == 'none':
+        return 'none'
+    parts = decryption.split('.')
+    if len(parts) != 4 or parts[0] != 'mlkem768x25519plus' or parts[1] not in ['native', 'xorpub', 'random']:
+        raise UpdateError('Unsupported VLESS encryption health-probe configuration')
+    try:
+        private = base64.urlsafe_b64decode(parts[3] + '=' * (-len(parts[3]) % 4))
+    except ValueError:
+        raise UpdateError('Invalid VLESS encryption key format') from None
+    if len(private) != 32:
+        raise UpdateError('Health probe currently supports X25519 server keys only')
+    # Derive the public key via stdin. The private key never enters argv, the
+    # journal, persisted health configuration, or the disposable client file.
+    der = bytes.fromhex('302e020100300506032b656e04220420') + private
+    result = subprocess.run(['openssl', 'pkey', '-inform', 'DER', '-pubout', '-outform', 'DER'],
+                            input=der, capture_output=True, timeout=10)
+    header = bytes.fromhex('302a300506032b656e032100')
+    if result.returncode or not result.stdout.startswith(header) or len(result.stdout) != len(header) + 32:
+        raise UpdateError('Could not derive the VLESS health-probe public key')
+    public = base64.urlsafe_b64encode(result.stdout[-32:]).decode().rstrip('=')
+    return f'{parts[0]}.{parts[1]}.0rtt.{public}'
+
+
+def proxy_health(client_binary):
+    """Use the previous core as client to test old-client compatibility through TLS."""
+    if not active():
+        return False
+    config = json.loads(CONFIG.read_text())
+    health = json.loads(HEALTH.read_text())
+    inbound = next(i for i in config['inbounds']
+                   if i.get('protocol') == 'vless' and
+                   i.get('streamSettings', {}).get('network') in ['xhttp', 'splithttp'])
+    user = inbound['settings']['clients'][0]
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+    spec = {
+        'log': {'loglevel': 'error'},
+        'inbounds': [{'listen': '127.0.0.1', 'port': port, 'protocol': 'socks',
+                      'settings': {'auth': 'noauth', 'udp': False}}],
+        'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{
+            'address': '127.0.0.1', 'port': health['tlsPort'],
+            'users': [{'id': user['id'], 'encryption': client_encryption(inbound['settings']['decryption'])}],
+        }]}, 'streamSettings': {
+            'network': 'xhttp', 'security': 'tls',
+            'tlsSettings': {'serverName': health['serverName'], 'allowInsecure': False},
+            'xhttpSettings': {**inbound['streamSettings']['xhttpSettings'],
+                              'host': health['serverName']},
+        }}],
+    }
+    with tempfile.TemporaryDirectory(prefix='.health-', dir=BINARY.parent) as folder:
+        path = Path(folder) / 'client.json'
+        path.write_text(json.dumps(spec)); path.chmod(0o600)
+        with open(Path(folder) / 'client.log', 'w') as client_log:
+            client = subprocess.Popen([str(client_binary), 'run', '-c', str(path)],
+                                      stdout=client_log, stderr=subprocess.STDOUT)
+            try:
+                for _ in range(60):
+                    if client.poll() is not None:
+                        return False
+                    try:
+                        with socket.create_connection(('127.0.0.1', port), timeout=.2):
+                            break
+                    except OSError:
+                        time.sleep(.1)
+                else:
+                    return False
+                for target in health['checks']:
+                    result = run(['curl', '--silent', '--show-error', '--max-time', '15',
+                                  '--noproxy', '', '--socks5-hostname', f'127.0.0.1:{port}',
+                                  '--output', '/dev/null', '--write-out', '%{http_code}',
+                                  target['url']], timeout=20)
+                    if result.returncode == 0 and result.stdout.strip() == str(target['status']):
+                        return True
+                    log(f'Health probe: curlExit={result.returncode}, HTTP={result.stdout.strip()[:3]}')
+                    detail = result.stderr[-2000:] + '\n' + (Path(folder) / 'client.log').read_text()[-6000:]
+                    error_file = STATE / 'health-error.log'
+                    error_file.write_text(detail); error_file.chmod(0o600)
+                return False
+            finally:
+                client.terminate()
+                try:
+                    client.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    client.kill(); client.wait()
+
+
+def install_atomic(source):
+    stage = BINARY.with_name('.xray-update-next')
+    shutil.copy2(source, stage)
+    with open(stage, 'rb') as stream:
+        os.fsync(stream.fileno())
+    os.replace(stage, BINARY)
+    fd = os.open(BINARY.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def prune_backups():
+    root = STATE / 'backups'
+    backups = sorted((p for p in root.iterdir() if p.is_dir() and not p.is_symlink()),
+                     key=lambda p: p.stat().st_mtime, reverse=True)
+    for folder in backups[3:]:
+        if folder.resolve().parent != root.resolve() or not (folder / 'metadata.json').is_file():
+            raise UpdateError('Backup retention target failed containment check')
+        shutil.rmtree(folder)
+
+
+def perform_update(check=False, dry_run=False):
+    current = core_version(BINARY)
+    release = release_info(json.loads(request(API, 2 * 1024 * 1024)), platform.machine())
+    result = {'time': dt.datetime.now(dt.timezone.utc).isoformat(),
+              'installed': current, 'latestStable': release['version']}
+    if version_tuple(current) >= version_tuple(release['version']):
+        result['status'] = 'up-to-date' if current == release['version'] else 'newer-installed-no-downgrade'
+        write_json(STATE / 'last-run.json', result); log(json.dumps(result)); return result
+    if check:
+        result['status'] = 'update-available'
+        log(json.dumps(result)); return result
+    if not active():
+        result['status'] = 'skipped-inactive-service'
+        write_json(STATE / 'last-run.json', result); log(json.dumps(result)); return result
+    config_hash, old_hash = sha(CONFIG), sha(BINARY)
+    with tempfile.TemporaryDirectory(prefix='.update-', dir=BINARY.parent) as folder:
+        candidate = download_candidate(release, Path(folder))
+        validate_config(candidate)
+        if not proxy_health(BINARY):
+            raise UpdateError('Existing XHTTP+TLS path is unhealthy; update deferred')
+        if dry_run:
+            result['status'] = 'dry-run-passed'
+            log(json.dumps(result)); return result
+        if sha(CONFIG) != config_hash or sha(BINARY) != old_hash:
+            raise UpdateError('Core/config changed during preflight; update deferred')
+        root = STATE / 'backups'; root.mkdir(mode=0o700, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix=f'{current}-', dir=root))
+        shutil.copy2(BINARY, backup / 'xray')
+        shutil.copy2(CONFIG, backup / 'config.json'); (backup / 'config.json').chmod(0o600)
+        write_json(backup / 'metadata.json', {**result, 'coreSha256': old_hash, 'configSha256': config_hash})
+        assert sha(backup / 'xray') == old_hash and sha(backup / 'config.json') == config_hash
+        prune_backups()
+        result['backup'] = str(backup)
+        replaced = False
+        try:
+            # Record replacement ownership before os.replace so a signal at the
+            # replace boundary still takes the rollback path.
+            replaced = True
+            install_atomic(candidate)
+            restart()
+            if core_version(BINARY) != release['version'] or not proxy_health(backup / 'xray'):
+                raise UpdateError('New core failed the previous-client XHTTP+TLS probe')
+            result['status'] = 'updated'
+            result['installed'] = release['version']
+            write_json(STATE / 'last-run.json', result)
+        except BaseException as error:
+            if replaced:
+                install_atomic(backup / 'xray')
+                restart()
+                recovered = proxy_health(BINARY)
+                result.update(status='rolled-back' if recovered else 'rollback-health-failed',
+                              installed=current)
+                write_json(STATE / 'last-run.json', result)
+                log(json.dumps(result))
+                if not recovered:
+                    raise UpdateError('Old core restored but health check failed; operator action required') from error
+            raise UpdateError('Update failed; previous core restored') from error
+    log(json.dumps(result)); return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Only compare stable release metadata')
+    mode.add_argument('--dry-run', action='store_true', help='Verify download, config and existing TLS path without updating')
+    mode.add_argument('--probe-only', action='store_true', help='Verify existing XHTTP+TLS end-to-end probe without modifying anything')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('Run as root')
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(STATE / 'update.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log('Another update check is already running; skipped'); return 0
+        def stopped(_signal, _frame):
+            raise UpdateError('Update interrupted')
+        signal.signal(signal.SIGTERM, stopped)
+        signal.signal(signal.SIGINT, stopped)
+        try:
+            if args.probe_only:
+                ok = proxy_health(BINARY)
+                log(json.dumps({'service': SERVICE, 'healthProbe': ok}))
+                return 0 if ok else 1
+            perform_update(check=args.check, dry_run=args.dry_run)
+            return 0
+        except Exception as error:
+            log(f'ERROR: {error.__class__.__name__}: {error}')
+            return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+__XRAY_UPDATER_PY__
+  chmod 700 "$XRAY_UPDATER"
+  python3 -m py_compile "$XRAY_UPDATER" || die "自动更新脚本语法校验失败。"
+
+  cat >"$XRAY_UPDATE_SERVICE" <<'EOF'
+[Unit]
+Description=Check and update Xray XHTTP core from official stable releases
+Wants=network-online.target
+After=network-online.target
+ConditionFileIsExecutable=/opt/xray-xhttp/xray
+ConditionPathExists=/etc/xray-xhttp/config.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/xray-xhttp-stable-update.py
+TimeoutStartSec=8min
+TimeoutStopSec=90s
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/xray-xhttp /var/lib/xray-xhttp-update
 EOF
 
-  if sysctl -w net.core.default_qdisc=fq >/dev/null &&
-    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null; then
-    echo "BBR + FQ 已启用：拥塞控制=$(sysctl -n net.ipv4.tcp_congestion_control)，队列=$(sysctl -n net.core.default_qdisc)"
-  else
-    rm -f "$bbr_file"
-    echo "警告：BBR + FQ 设置失败，已跳过，不影响 XHTTP 节点安装。"
-  fi
+  cat >"$XRAY_UPDATE_TIMER" <<'EOF'
+[Unit]
+Description=Daily Xray stable core update at 04:10 China time
+
+[Timer]
+OnCalendar=*-*-* 04:10:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=true
+Unit=xray-xhttp-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now xray-xhttp-update.timer >/dev/null
+  echo "Xray 核心每日自动更新已启用（每天 04:10 CST，含 SHA-256 + 端到端 TLS+XHTTP 兼容性实测 + 自动回滚）。"
 }
 
 install_xray() {
@@ -227,17 +1180,19 @@ ensure_shared_caddy_user() {
 ensure_shared_caddy_base() {
   ensure_shared_caddy_user
   install -d -m 750 -o root -g "$CADDY_SERVICE_USER" "$CADDY_DIR" "$CADDY_SITE_DIR" "$CADDY_ROUTE_DIR"
-  # 所有脚本使用同一主配置；forward_proxy 只能放在 Naive 的 route 内。
+  # 所有脚本使用同一主配置；仅记录 ERROR 级日志，不留访问日志。
   cat >"$CADDYFILE" <<EOF
 {
-    admin off
-    auto_https disable_redirects
-    servers {
-        protocols h1 h2
-    }
-    log {
-        output discard
-    }
+	admin off
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+	log {
+		output stderr
+		level ERROR
+		format json
+	}
 }
 
 import ${CADDY_SITE_DIR}/*.caddy
@@ -368,7 +1323,7 @@ start_xray_service() {
 }
 
 write_caddy() {
-  local domain="$1" port="$2" path="$3" cover_domain="$4"
+  local domain="$1" port="$2" path="$3" cover_mode="$4" cover_value="$5" trusted_header="$6"
   local site_file="${CADDY_SITE_DIR}/xray-${domain}.caddy"
   local route_dir="${CADDY_ROUTE_DIR}/${domain}"
   local route_file="${route_dir}/xray-xhttp.caddy"
@@ -377,7 +1332,6 @@ write_caddy() {
 
   [[ ! -f "${CADDY_SITE_DIR}/naive-${domain}.caddy" ]] ||
     die "XHTTP 与 NaiveProxy 不能使用同一个域名；请为 XHTTP 使用独立子域名。"
-
   [[ ! -f "${CADDY_SITE_DIR}/singbox-grpc-${domain}.caddy" ]] ||
     die "XHTTP 与 sing-box gRPC 不能使用同一个域名；请为 XHTTP 使用独立子域名。"
   [[ ! -f "${CADDY_SITE_DIR}/singbox-sub-${domain}.caddy" ]] ||
@@ -387,38 +1341,130 @@ write_caddy() {
     rm -f "$site_file"
     cat >"$route_file" <<EOF
 handle ${path}* {
-    reverse_proxy 127.0.0.1:${port}
+	reverse_proxy 127.0.0.1:${port} {
+		header_up ${trusted_header} 1
+		flush_interval -1
+		transport http {
+			versions h2c
+			keepalive 5m
+			keepalive_idle_conns 128
+			read_timeout 0
+			write_timeout 0
+		}
+	}
 }
 EOF
   else
     rm -f "$route_file"
-    cat >"$site_file" <<EOF
+    if [[ "$cover_mode" == "static" ]]; then
+      cat >"$site_file" <<EOF
 ${domain}:443 {
-    handle ${path}* {
-        reverse_proxy 127.0.0.1:${port}
-    }
-EOF
-    if [[ -n "$cover_domain" ]]; then
-      cat >>"$site_file" <<EOF
-    handle {
-        encode gzip
-        header {
-            defer
-            -Via
-        }
-        reverse_proxy https://${cover_domain} {
-            header_up Host ${cover_domain}
-        }
-    }
-EOF
-    else
-      cat >>"$site_file" <<'EOF'
-    respond 404
-EOF
-    fi
-    cat >>"$site_file" <<'EOF'
+	handle ${path}* {
+		reverse_proxy 127.0.0.1:${port} {
+			@xhttp_rejected status 400 404
+			handle_response @xhttp_rejected {
+				root * ${cover_value}
+				encode gzip
+				header {
+					defer
+					-Server
+					-Via
+					X-Content-Type-Options nosniff
+				}
+				rewrite * /404.html
+				file_server {
+					status 404
+				}
+			}
+			header_up ${trusted_header} 1
+			flush_interval -1
+			transport http {
+				versions h2c
+				keepalive 5m
+				keepalive_idle_conns 128
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	handle {
+		root * ${cover_value}
+		encode gzip
+		header {
+			defer
+			-Server
+			-Via
+			X-Content-Type-Options nosniff
+		}
+		file_server
+	}
+
+	handle_errors {
+		root * ${cover_value}
+		encode gzip
+		header {
+			defer
+			-Server
+			-Via
+			X-Content-Type-Options nosniff
+		}
+		rewrite * /404.html
+		file_server
+	}
 }
 EOF
+    elif [[ "$cover_mode" == "proxy" && -n "$cover_value" ]]; then
+      cat >"$site_file" <<EOF
+${domain}:443 {
+	handle ${path}* {
+		reverse_proxy 127.0.0.1:${port} {
+			header_up ${trusted_header} 1
+			flush_interval -1
+			transport http {
+				versions h2c
+				keepalive 5m
+				keepalive_idle_conns 128
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	handle {
+		encode gzip
+		header {
+			defer
+			-Server
+			-Via
+			X-Content-Type-Options nosniff
+		}
+		reverse_proxy https://${cover_value} {
+			header_up Host ${cover_value}
+		}
+	}
+}
+EOF
+    else
+      cat >"$site_file" <<EOF
+${domain}:443 {
+	handle ${path}* {
+		reverse_proxy 127.0.0.1:${port} {
+			header_up ${trusted_header} 1
+			flush_interval -1
+			transport http {
+				versions h2c
+				keepalive 5m
+				keepalive_idle_conns 128
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+	respond 404
+}
+EOF
+    fi
   fi
 
   chown root:"$CADDY_SERVICE_USER" "$site_file" "$route_file" 2>/dev/null || true
@@ -429,66 +1475,143 @@ EOF
 
 install_node() {
   install_deps
-  configure_bbr
+  configure_bbr_and_tuning
   configure_china_time
+  configure_journald_limit
+  configure_fail2ban
+  configure_firewall
+  configure_ssh_hardening
   ensure_shared_caddy_ready
   install_xray
   systemctl stop xray-xhttp 2>/dev/null || true
 
-  local domain ip port uuid path name tmp link cover_domain caddy_conf
+  local domain ip port uuid path name tmp link caddy_conf trusted_header
+  local cover_mode="static" cover_value="$DEFAULT_STATIC_SITE_DIR" cover_choice=""
   local vless_decryption="none" vless_encryption="none" encryption_pair
+
   read -r -p "请输入已解析到本机的 XHTTP 域名/子域名：" domain
   domain="${domain#https://}"; domain="${domain%%/*}"; domain="${domain,,}"
   valid_domain "$domain" || die "域名格式不正确。"
   ip="$(public_ipv4)"
-  check_domain "$domain" "$ip"
+  if confirm_yes "是否校验域名 $domain 解析到本机 IP（多机智能 DNS 切线共享域名可输入 n 跳过）？"; then
+    check_domain "$domain" "$ip"
+  fi
+
   if [[ -f "${CADDY_SITE_DIR}/filebrowser-${domain}.caddy" ]]; then
     echo "检测到 File Browser 正在共用 ${domain}:443；保留网盘根路径，XHTTP 只添加随机路径路由。"
-    cover_domain=""
+    cover_mode="filebrowser"
+    cover_value=""
   else
-    read -r -p "反代伪装网站域名（例如 www.example.com；直接回车不使用，根路径返回 404）: " cover_domain
-    cover_domain="${cover_domain#https://}"; cover_domain="${cover_domain#http://}"; cover_domain="${cover_domain%%/*}"; cover_domain="${cover_domain,,}"
-    [[ "$cover_domain" == "0" || "$cover_domain" == "none" || "$cover_domain" == "no" ]] && cover_domain=""
-    if [[ -n "$cover_domain" ]]; then
-      valid_domain "$cover_domain" || die "根路径反代域名格式不正确。"
-      [[ "$cover_domain" != "$domain" ]] || die "根路径反代域名不能和 XHTTP 域名相同，否则会形成循环反代。"
-    fi
+    echo
+    echo "请选择伪装站点方式（默认 1，每台机器生成独一无二的多页静态网页）："
+    echo "  1. 自动生成本机专属静态伪装站（推荐，默认 ${DEFAULT_STATIC_SITE_DIR}）"
+    echo "  2. 使用已存在的本地静态站目录（适合多机共享同一伪装站）"
+    echo "  3. 反代外部网站域名"
+    read -r -p "请选择 [1]: " cover_choice
+    case "${cover_choice:-1}" in
+      1)
+        cover_mode="static"
+        cover_value="$DEFAULT_STATIC_SITE_DIR"
+        generate_unique_static_site "$cover_value" "$domain"
+        ;;
+      2)
+        cover_mode="static"
+        read -r -p "请输入本地静态站目录路径 [${DEFAULT_STATIC_SITE_DIR}]: " cover_value
+        cover_value="${cover_value:-$DEFAULT_STATIC_SITE_DIR}"
+        [[ -d "$cover_value" && -f "${cover_value}/index.html" ]] || die "目录不存在或缺少 index.html：$cover_value"
+        if [[ ! -f "${cover_value}/404.html" ]]; then
+          cp "${cover_value}/index.html" "${cover_value}/404.html"
+        fi
+        chown -R root:"$CADDY_SERVICE_USER" "$cover_value" 2>/dev/null || true
+        find "$cover_value" -type d -exec chmod 755 {} +
+        find "$cover_value" -type f -exec chmod 644 {} +
+        ;;
+      3)
+        cover_mode="proxy"
+        read -r -p "反代伪装网站域名（例如 www.example.com）: " cover_value
+        cover_value="${cover_value#https://}"; cover_value="${cover_value#http://}"; cover_value="${cover_value%%/*}"; cover_value="${cover_value,,}"
+        valid_domain "$cover_value" || die "根路径反代域名格式不正确。"
+        [[ "$cover_value" != "$domain" ]] || die "根路径反代域名不能和 XHTTP 域名相同，否则会形成循环反代。"
+        ;;
+      *)
+        die "无效的伪装站点选项。"
+        ;;
+    esac
   fi
+
   if confirm_yes "是否启用 VLESS Encryption（默认开启；输入 n 关闭；需要兼容的新版 Xray 客户端）?"; then
     encryption_pair="$(generate_vless_encryption_pair)"
     IFS=$'\t' read -r vless_decryption vless_encryption <<<"$encryption_pair"
     [[ -n "$vless_decryption" && -n "$vless_encryption" ]] || die "VLESS Encryption 参数读取失败。"
   fi
+
   port="$(local_port)"
   uuid="$(cat /proc/sys/kernel/random/uuid)"
   path="/$(openssl rand -hex 8)"
+  trusted_header="X-Xray-Trusted-$(openssl rand -hex 16)"
   read -r -p "节点名称 [XHTTP]: " name
   name="${name:-XHTTP}"; name="${name// /-}"
 
   mkdir -p "$XRAY_DIR"; tmp="$(mktemp --suffix=.json)"
   cat >"$tmp" <<EOF
 {
-  "log": { "loglevel": "warning" },
-  "inbounds": [{
-    "listen": "127.0.0.1",
-    "port": $port,
-    "protocol": "vless",
-    "settings": { "clients": [{ "id": "$uuid", "email": "xhttp" }], "decryption": "$(json_escape "$vless_decryption")" },
-    "streamSettings": { "network": "xhttp", "sockopt": { "trustedXForwardedFor": ["127.0.0.1/32", "::1/128"] }, "xhttpSettings": { "path": "$path", "mode": "auto" } }
-  }],
-  "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+  "log": {
+    "loglevel": "warning",
+    "access": "none"
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": $port,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "$uuid",
+            "email": "xhttp"
+          }
+        ],
+        "decryption": "$(json_escape "$vless_decryption")"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "sockopt": {
+          "trustedXForwardedFor": [
+            "$trusted_header"
+          ]
+        },
+        "xhttpSettings": {
+          "path": "$path",
+          "mode": "auto"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct",
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "UseIPv4v6"
+        }
+      }
+    }
+  ]
 }
 EOF
   "$XRAY_BIN" run -test -format json -c "$tmp" >/dev/null || { rm -f "$tmp"; die "生成的 Xray 配置未通过校验。"; }
   install -m 600 "$tmp" "$XRAY_CONFIG"; rm -f "$tmp"
   write_xray_service
   start_xray_service "$port"
-  write_caddy "$domain" "$port" "$path" "$cover_domain"
+  write_caddy "$domain" "$port" "$path" "$cover_mode" "$cover_value" "$trusted_header"
   if [[ -f "${CADDY_SITE_DIR}/filebrowser-${domain}.caddy" ]]; then
     caddy_conf="${CADDY_ROUTE_DIR}/${domain}/xray-xhttp.caddy"
   else
     caddy_conf="${CADDY_SITE_DIR}/xray-${domain}.caddy"
   fi
+
+  install_auto_updater "$domain"
 
   link="vless://${uuid}@${domain}:443?encryption=$(urlencode "$vless_encryption")&security=tls&sni=${domain}&fp=chrome&type=xhttp&path=${path}&mode=auto#${name}"
   cat >"$XRAY_INFO" <<EOF
@@ -498,17 +1621,21 @@ LOCAL_PORT='$port'
 PATH='$path'
 UUID='$uuid'
 CADDY_CONF='$caddy_conf'
-COVER_DOMAIN='$cover_domain'
+COVER_MODE='$cover_mode'
+COVER_VALUE='$cover_value'
+COVER_DOMAIN='$([[ "$cover_mode" == "proxy" ]] && printf '%s' "$cover_value" || true)'
+TRUSTED_HEADER='$trusted_header'
 VLESS_ENCRYPTION='$vless_encryption'
 LINK='$link'
 EOF
   chmod 600 "$XRAY_INFO"
   echo
-  echo "XHTTP 节点已创建，公网 TCP/443 通过 shared-caddy 共享："
+  echo "XHTTP 节点已创建（生产级基线 $SCRIPT_VERSION），公网 TCP/443 通过 shared-caddy 共享："
   echo "$link"
-  if [[ -n "$cover_domain" ]]; then
-    echo
-    echo "根路径已反代到：https://$cover_domain"
+  if [[ "$cover_mode" == "static" ]]; then
+    echo "本地专属静态伪装站：${cover_value}"
+  elif [[ "$cover_mode" == "proxy" && -n "$cover_value" ]]; then
+    echo "根路径已反代到：https://${cover_value}"
   fi
   echo
   qrencode -t ANSIUTF8 "$link"
@@ -627,92 +1754,73 @@ show_link() {
     subscription_info_value SUBSCRIPTION_URL
   fi
 }
-show_status() { systemctl status xray-xhttp --no-pager; }
+show_status() {
+  systemctl status xray-xhttp shared-caddy --no-pager || true
+  echo
+  echo "=== 自动更新定时器 ==="
+  systemctl list-timers xray-xhttp-update.timer --no-pager 2>/dev/null || true
+}
 show_logs() { journalctl -u xray-xhttp -n 100 --no-pager; }
 restart_xray() { require_node_files; local port; port="$(info_value LOCAL_PORT)"; systemctl restart xray-xhttp; wait_for_xray_listener "$port" || die "Xray 重启后未正常监听。"; echo "Xray 已重启。"; }
+
+harden_existing_node() {
+  require_node_files
+  install_deps
+  configure_bbr_and_tuning
+  configure_china_time
+  configure_journald_limit
+  configure_fail2ban
+  configure_firewall
+  configure_ssh_hardening
+
+  local domain
+  domain="$(info_value DOMAIN)"
+  [[ -n "$domain" ]] || die "未能读取现有节点域名。"
+
+  # 补齐 UseIPv4v6 与 access: none（完全不动 UUID / path / decryption / port）
+  python3 - "$XRAY_CONFIG" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+cfg = json.loads(p.read_text(encoding="utf-8"))
+cfg.setdefault("log", {})["loglevel"] = "warning"
+cfg["log"]["access"] = "none"
+obs = cfg.get("outbounds") or []
+if obs and isinstance(obs[0], dict):
+    obs[0].setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = "UseIPv4v6"
+tmp = p.with_suffix(".tmp.json")
+tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+tmp.chmod(0o600)
+tmp.replace(p)
+PY
+  "$XRAY_BIN" run -test -c "$XRAY_CONFIG" >/dev/null || die "补齐配置后 Xray 校验失败。"
+  restart_xray
+  install_auto_updater "$domain"
+  echo "现有节点已无损补齐全部生产级加固、内核调优、UseIPv4v6 出站与每日自动更新（连接参数未变）。"
+}
+
+regen_static_site() {
+  require_node_files
+  local domain site_dir
+  domain="$(info_value DOMAIN)"
+  site_dir="$(info_value COVER_VALUE || true)"
+  [[ -n "$site_dir" && "$site_dir" == /* ]] || site_dir="$DEFAULT_STATIC_SITE_DIR"
+  echo "将为 ${domain} 在 ${site_dir} 重新生成一套全新的随机主题静态伪装站。"
+  confirm_yes "是否继续？" || return 0
+  generate_unique_static_site "$site_dir" "$domain"
+  echo "已完成静态伪装站刷新，无需重启 Xray/Caddy。"
+}
 
 upgrade_xray() {
   require_node_files
   [[ -x "$XRAY_BIN" ]] || die "未找到已安装的 Xray 内核。"
-
-  local machine asset current latest tmp zip digest expected binary backup port newest
-  machine="$(uname -m)"
-  case "$machine" in
-    x86_64|amd64) asset="Xray-linux-64.zip" ;;
-    aarch64|arm64) asset="Xray-linux-arm64-v8a.zip" ;;
-    *) die "不支持的 CPU 架构：$machine" ;;
-  esac
-
-  current="$("$XRAY_BIN" version 2>/dev/null | awk 'NR == 1 { print $2 }')" ||
-    die "无法读取当前 Xray 版本。"
-  [[ -n "$current" ]] || die "无法读取当前 Xray 版本。"
-  latest="$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)" ||
-    die "无法获取 Xray 最新稳定版本。"
-  [[ -n "$latest" ]] || die "无法获取 Xray 最新稳定版本。"
-
-  if [[ "$current" == "${latest#v}" ]]; then
-    echo "已是最新稳定版本：v$current"
-    return 0
+  local domain
+  domain="$(info_value DOMAIN)"
+  if [[ ! -x "$XRAY_UPDATER" || ! -f "$XRAY_HEALTH" ]]; then
+    install_auto_updater "$domain"
   fi
-
-  newest="$(printf '%s\n%s\n' "$current" "${latest#v}" | sort -V | tail -n1)"
-  if [[ "$newest" == "$current" ]]; then
-    echo "当前版本 v$current 高于最新稳定版本 $latest，可能是预发布版；为避免降级，本次不更新。"
-    return 0
-  fi
-
-  echo "当前版本：v$current"
-  echo "最新稳定版本：$latest"
-  confirm_yes "是否更新 Xray-core？" || { echo "已取消更新。"; return 0; }
-
-  tmp="$(mktemp -d)"
-  zip="$tmp/xray.zip"
-  digest="$tmp/xray.zip.dgst"
-  if ! curl -fL "https://github.com/XTLS/Xray-core/releases/download/${latest}/${asset}" -o "$zip"; then
-    rm -rf "$tmp"
-    die "Xray 下载失败，原版本未改动。"
-  fi
-  if ! curl -fL "https://github.com/XTLS/Xray-core/releases/download/${latest}/${asset}.dgst" -o "$digest"; then
-    rm -rf "$tmp"
-    die "Xray 校验文件下载失败，原版本未改动。"
-  fi
-  expected="$(sed -n 's/^SHA2-256= *\([0-9a-fA-F]\{64\}\)$/\1/p' "$digest" | head -n1)"
-  if [[ -z "$expected" ]] || ! printf '%s  %s\n' "$expected" "$zip" | sha256sum -c - >/dev/null; then
-    rm -rf "$tmp"
-    die "Xray 安装包 SHA-256 校验失败，原版本未改动。"
-  fi
-  if ! unzip -q "$zip" -d "$tmp"; then
-    rm -rf "$tmp"
-    die "Xray 安装包解压失败，原版本未改动。"
-  fi
-  binary="$tmp/xray"
-  if [[ ! -x "$binary" ]]; then
-    rm -rf "$tmp"
-    die "Xray 安装包不完整，原版本未改动。"
-  fi
-  if ! "$binary" run -test -c "$XRAY_CONFIG"; then
-    rm -rf "$tmp"
-    die "新 Xray 无法通过现有配置校验，原版本未改动。"
-  fi
-
-  backup="${XRAY_BIN}.previous"
-  cp -a "$XRAY_BIN" "$backup"
-  install -m 755 "$binary" "$XRAY_BIN"
-  rm -rf "$tmp"
-  port="$(info_value LOCAL_PORT)"
-
-  if ! systemctl restart xray-xhttp ||
-     ! systemctl is-active --quiet xray-xhttp ||
-     ! wait_for_xray_listener "$port"; then
-    install -m 755 "$backup" "$XRAY_BIN"
-    systemctl restart xray-xhttp || true
-    wait_for_xray_listener "$port" || true
-    rm -f "$backup"
-    die "新 Xray 启动或监听检查失败，已回滚到 v$current。"
-  fi
-
-  rm -f "$backup"
-  echo "Xray-core 已从 v$current 更新到 $latest。"
+  echo "正在调用生产级自动更新器检查并更新 Xray-core（含 SHA-256 与端到端兼容性实测）..."
+  "$XRAY_UPDATER"
 }
 
 uninstall_node() {
@@ -723,14 +1831,14 @@ uninstall_node() {
     [[ -n "$conf" ]] || conf="$(info_value NGINX_CONF || true)"
   fi
   remove_subscription_node true || true
-  systemctl disable --now xray-xhttp 2>/dev/null || true
-  rm -f "$XRAY_SERVICE" "$XRAY_CONFIG" "$XRAY_INFO" "$SUBSCRIPTION_INFO_FILE"
+  systemctl disable --now xray-xhttp xray-xhttp-update.timer 2>/dev/null || true
+  rm -f "$XRAY_SERVICE" "$XRAY_UPDATE_SERVICE" "$XRAY_UPDATE_TIMER" "$XRAY_UPDATER" "$XRAY_CONFIG" "$XRAY_INFO" "$XRAY_HEALTH" "$SUBSCRIPTION_INFO_FILE"
   [[ -n "$conf" ]] && rm -f "$conf"
   systemctl daemon-reload
   if [[ -f "$CADDYFILE" && -x "$CADDY_BIN" ]]; then
     restart_shared_caddy || true
   fi
-  echo "XHTTP 节点已卸载；Xray 二进制保留在 $XRAY_ROOT。"
+  echo "XHTTP 节点与自动更新器已卸载；Xray 二进制保留在 $XRAY_ROOT，系统防火墙与内核调优保留。"
 }
 
 menu() {
@@ -738,15 +1846,17 @@ menu() {
 ========================================
  Xray XHTTP TLS 节点脚本 $SCRIPT_VERSION
 ========================================
-1. 安装 / 重建 XHTTP 节点
+1. 安装 / 重建 XHTTP 节点（含全套生产基线）
 2. 查看节点链接和二维码
-3. 查看状态
+3. 查看状态与自动更新计划
 4. 查看日志
 5. 重启 Xray
 6. 卸载 XHTTP 节点
 7. 加入 / 更新聚合订阅
 8. 退出聚合订阅
-9. 检查 / 更新 Xray-core
+9. 检查 / 更新 Xray-core（含端到端实测回滚）
+10. 补齐现有节点调优、加固与自动更新（不改连接）
+11. 重新生成本机专属静态伪装站
 0. 退出
 EOF
   local choice
@@ -761,6 +1871,8 @@ EOF
     7) generate_subscription ;;
     8) remove_subscription_node ;;
     9) upgrade_xray ;;
+    10) harden_existing_node ;;
+    11) regen_static_site ;;
     0) exit 0 ;;
     *) die "无效选项。" ;;
   esac
@@ -774,6 +1886,8 @@ case "${1:-}" in
   logs) show_logs ;;
   restart) restart_xray ;;
   update|upgrade) upgrade_xray ;;
+  harden|optimize) harden_existing_node ;;
+  regen-site) regen_static_site ;;
   subscription|subscribe|sub) generate_subscription ;;
   unsubscribe|unsub) remove_subscription_node ;;
   uninstall) uninstall_node ;;
