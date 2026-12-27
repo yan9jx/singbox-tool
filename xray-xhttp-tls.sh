@@ -6,7 +6,7 @@
 # 深度 TCP/BBR 调优、journald 限额、fail2ban 与 SSH 仅密钥加固。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="v3.1"
+SCRIPT_VERSION="v3.2"
 XRAY_ROOT="/opt/xray-xhttp"
 XRAY_BIN="$XRAY_ROOT/xray"
 XRAY_DIR="/etc/xray-xhttp"
@@ -112,9 +112,17 @@ configure_china_time() {
 }
 
 configure_bbr_and_tuning() {
-  local current available
+  local current available mem_mb tcp_mem_val
   local proxy_file="/etc/sysctl.d/zz-ej-proxy-tuning.conf"
   local recovery_file="/etc/sysctl.d/99-ej-tcp-recovery.conf"
+  mem_mb="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
+  if (( mem_mb > 6000 )); then
+    tcp_mem_val="131072 196608 262144"
+  elif (( mem_mb > 2500 )); then
+    tcp_mem_val="65536 98304 131072"
+  else
+    tcp_mem_val="32768 49152 65536"
+  fi
   current="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "未知")"
 
   echo
@@ -130,7 +138,7 @@ configure_bbr_and_tuning() {
     echo "警告：当前内核不支持 BBR，跳过 BBR 启用，其余 TCP 参数继续按支持情况生效。"
   fi
 
-  cat >"$proxy_file" <<'EOF'
+  cat >"$proxy_file" <<EOF
 # Unified proxy node TCP/BBR tuning (loads after local.conf)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -145,7 +153,7 @@ net.ipv4.tcp_wmem = 4096 262144 16777216
 net.ipv4.tcp_max_syn_backlog = 4096
 net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_reordering = 12
-net.ipv4.tcp_mem = 32768 49152 65536
+net.ipv4.tcp_mem = ${tcp_mem_val}
 net.netfilter.nf_conntrack_max = 65536
 EOF
 
@@ -161,6 +169,66 @@ EOF
 
   sysctl --system >/dev/null 2>&1 || true
   echo "内核调优已生效：cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)，qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 未知)，reordering=$(sysctl -n net.ipv4.tcp_reordering 2>/dev/null || echo 未知)，retries2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null || echo 未知)"
+}
+
+configure_swap() {
+  local swap_mb mem_mb rec_gb avail_mb swap_input swap_mb_req swap_file="/swapfile"
+  swap_mb="$(awk '/^SwapTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+  mem_mb="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)"
+
+  echo
+  if (( swap_mb >= 512 )); then
+    echo "当前已启用 Swap（${swap_mb} MB），跳过新建。"
+    return
+  fi
+
+  if (( mem_mb <= 1200 )); then
+    rec_gb=1
+  else
+    rec_gb=2
+  fi
+
+  echo "当前物理内存约 ${mem_mb} MB，Swap：${swap_mb} MB。"
+  if ! confirm_yes "是否创建并开启虚拟内存 Swap（推荐 ${rec_gb}G，防止小内存 OOM）？"; then
+    echo "已跳过 Swap 配置。"
+    return
+  fi
+
+  read -r -p "请输入 Swap 大小（单位 GB，支持 1~8）[${rec_gb}]: " swap_input
+  swap_input="${swap_input:-$rec_gb}"
+  swap_input="${swap_input%[Gg]}"
+  [[ "$swap_input" =~ ^[1-8]$ ]] || die "Swap 大小请输入 1~8 之间的整数（单位 GB）。"
+  swap_mb_req=$(( swap_input * 1024 ))
+
+  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  if (( avail_mb < swap_mb_req + 1536 )); then
+    echo "警告：根分区可用空间仅 ${avail_mb} MB，不足以安全创建 ${swap_input}G Swap（需额外保留 1.5GB），已跳过。"
+    return
+  fi
+
+  if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$swap_file"; then
+    swapoff "$swap_file" 2>/dev/null || true
+  fi
+  rm -f "$swap_file"
+  if ! fallocate -l "${swap_input}G" "$swap_file" 2>/dev/null; then
+    dd if=/dev/zero of="$swap_file" bs=1M count="$swap_mb_req" status=none || { rm -f "$swap_file"; echo "警告：创建 Swap 文件失败，已跳过。"; return; }
+  fi
+  chmod 600 "$swap_file"
+  if ! mkswap "$swap_file" >/dev/null || ! swapon "$swap_file"; then
+    rm -f "$swap_file"
+    echo "警告：启用 Swap 失败（可能是容器化/OpenVZ 环境限制），已跳过。"
+    return
+  fi
+
+  grep -vE "^${swap_file}[[:space:]]" /etc/fstab >/etc/fstab.ej.tmp 2>/dev/null || true
+  printf '%s none swap sw 0 0\n' "$swap_file" >>/etc/fstab.ej.tmp
+  mv /etc/fstab.ej.tmp /etc/fstab
+
+  cat >/etc/sysctl.d/99-ej-swap.conf <<'EOF'
+vm.swappiness = 10
+EOF
+  sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+  echo "Swap 已开启并持久化：${swap_input}G（${swap_file}，vm.swappiness=10）。"
 }
 
 configure_journald_limit() {
@@ -260,6 +328,10 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now ej-firewall.service >/dev/null
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+    echo "检测到系统 UFW 处于启用状态，已自动放行 443/tcp 以避免拦截。"
+  fi
   echo "nftables 防火墙与 443 MSS<=1280 钳制已生效（TCP 白名单：${tcp_ports_csv}）。"
 }
 
@@ -1073,7 +1145,7 @@ EOF
 }
 
 install_xray() {
-  local machine asset latest tmp zip binary
+  local machine asset latest tmp zip dgst expected binary base_url
   [[ -x "$XRAY_BIN" ]] && return
   machine="$(uname -m)"
   case "$machine" in
@@ -1081,17 +1153,24 @@ install_xray() {
     aarch64|arm64) asset="Xray-linux-arm64-v8a.zip" ;;
     *) die "不支持的 CPU 架构：$machine" ;;
   esac
-  latest="$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+  latest="$(curl -fsSL --retry 3 --max-time 30 https://api.github.com/repos/XTLS/Xray-core/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
   [[ -n "$latest" ]] || die "无法获取 Xray 最新版本。"
-  tmp="$(mktemp -d)"; zip="$tmp/xray.zip"
-  curl -fL "https://github.com/XTLS/Xray-core/releases/download/${latest}/${asset}" -o "$zip"
+  tmp="$(mktemp -d)"; zip="$tmp/xray.zip"; dgst="$tmp/xray.zip.dgst"
+  base_url="https://github.com/XTLS/Xray-core/releases/download/${latest}/${asset}"
+  curl -fL --retry 3 --max-time 120 "$base_url" -o "$zip" || { rm -rf "$tmp"; die "Xray 安装包下载失败。"; }
+  curl -fL --retry 3 --max-time 30 "${base_url}.dgst" -o "$dgst" || { rm -rf "$tmp"; die "Xray SHA-256 校验文件下载失败。"; }
+  expected="$(sed -nE 's/^SHA(2-256|256)[[:space:]]*=[[:space:]]*([0-9a-fA-F]{64}).*/\2/Ip' "$dgst" | head -n1)"
+  if [[ -z "$expected" ]] || ! printf '%s  %s\n' "$expected" "$zip" | sha256sum -c - >/dev/null; then
+    rm -rf "$tmp"
+    die "Xray 安装包 SHA-256 校验失败，已中止安装。"
+  fi
   unzip -q "$zip" -d "$tmp"
   binary="$tmp/xray"
-  [[ -x "$binary" ]] || die "Xray 安装包不完整。"
+  [[ -x "$binary" ]] || { rm -rf "$tmp"; die "Xray 安装包不完整。"; }
   install -d -m 755 "$XRAY_ROOT"
   install -m 755 "$binary" "$XRAY_BIN"
   rm -rf "$tmp"
-  echo "已安装 Xray：$latest"
+  echo "已安装 Xray：$latest（SHA-256 校验通过）"
 }
 
 has_public_ipv4() {
@@ -1346,6 +1425,13 @@ ExecStart=$XRAY_BIN run -c $XRAY_CONFIG
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -1511,8 +1597,44 @@ EOF
   restart_shared_caddy
 }
 
+verify_node_end_to_end() {
+  local domain="$1" i cert_ok=false
+  echo
+  echo "正在等待 ${domain}:443 TLS 证书签发并执行端到端代理实测（最多等待 30 秒）..."
+  for i in $(seq 1 15); do
+    if echo | openssl s_client -servername "$domain" -connect 127.0.0.1:443 -verify_return_error </dev/null >/dev/null 2>&1; then
+      cert_ok=true
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$cert_ok" == "true" ]]; then
+    local dates
+    dates="$(echo | openssl s_client -servername "$domain" -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null || true)"
+    echo "✅ TLS 证书已就绪（${dates#notAfter=}）"
+    if [[ -x "$XRAY_UPDATER" && -f "$XRAY_HEALTH" ]]; then
+      if "$XRAY_UPDATER" --probe-only >/dev/null 2>&1; then
+        echo "✅ 端到端 XHTTP+TLS 代理连通性实测通过（本机客户端 → 443 TLS → Caddy → h2c → Xray → 公网出站正常）"
+      else
+        echo "⚠️ 证书已就绪，但端到端代理出站自检暂未通过，可稍后用菜单 12 重试或查看日志。"
+      fi
+    fi
+  else
+    echo "⚠️ 30 秒内尚未拿到正式受信任 TLS 证书（可能 DNS 尚未全局生效或走手动同步证书），可稍后用菜单 12 执行自检。"
+  fi
+}
+
+probe_node() {
+  require_node_files
+  local domain
+  domain="$(info_value DOMAIN)"
+  [[ -x "$XRAY_UPDATER" && -f "$XRAY_HEALTH" ]] || install_auto_updater "$domain"
+  verify_node_end_to_end "$domain"
+}
+
 install_node() {
   install_deps
+  configure_swap
   configure_bbr_and_tuning
   configure_china_time
   configure_journald_limit
@@ -1657,6 +1779,7 @@ EOF
   fi
 
   install_auto_updater "$domain"
+  verify_node_end_to_end "$domain"
 
   link="vless://${uuid}@${domain}:443?encryption=$(urlencode "$vless_encryption")&security=tls&sni=${domain}&fp=chrome&type=xhttp&path=${path}&mode=auto#${name}"
   cat >"$XRAY_INFO" <<EOF
@@ -1811,6 +1934,7 @@ restart_xray() { require_node_files; local port; port="$(info_value LOCAL_PORT)"
 harden_existing_node() {
   require_node_files
   install_deps
+  configure_swap
   configure_bbr_and_tuning
   configure_china_time
   configure_journald_limit
@@ -1843,6 +1967,8 @@ tmp.chmod(0o600)
 tmp.replace(p)
 PY
   "$XRAY_BIN" run -test -c "$XRAY_CONFIG" >/dev/null || die "补齐配置后 Xray 校验失败。"
+  write_xray_service
+  systemctl daemon-reload
   restart_xray
   install_auto_updater "$domain"
   echo "现有节点已无损补齐全部生产级加固、内核调优、UseIPv4v6 出站与每日自动更新（连接参数未变）。"
@@ -1906,6 +2032,8 @@ menu() {
 9. 检查 / 更新 Xray-core（含端到端实测回滚）
 10. 补齐现有节点调优、加固与自动更新（不改连接）
 11. 重新生成本机专属静态伪装站
+12. 端到端证书与代理连通性自检
+13. 配置 / 开启虚拟内存 Swap
 0. 退出
 EOF
   local choice
@@ -1922,6 +2050,8 @@ EOF
     9) upgrade_xray ;;
     10) harden_existing_node ;;
     11) regen_static_site ;;
+    12) probe_node ;;
+    13) configure_swap ;;
     0) exit 0 ;;
     *) die "无效选项。" ;;
   esac
@@ -1937,6 +2067,8 @@ case "${1:-}" in
   update|upgrade) upgrade_xray ;;
   harden|optimize) harden_existing_node ;;
   regen-site) regen_static_site ;;
+  probe|check) probe_node ;;
+  swap) configure_swap ;;
   subscription|subscribe|sub) generate_subscription ;;
   unsubscribe|unsub) remove_subscription_node ;;
   uninstall) uninstall_node ;;
