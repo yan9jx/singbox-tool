@@ -6,7 +6,7 @@
 # 深度 TCP/BBR 调优、journald 限额、fail2ban 与 SSH 仅密钥加固。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="v3.2"
+SCRIPT_VERSION="v3.2.1"
 XRAY_ROOT="/opt/xray-xhttp"
 XRAY_BIN="$XRAY_ROOT/xray"
 XRAY_DIR="/etc/xray-xhttp"
@@ -929,23 +929,47 @@ def proxy_health(client_binary):
     with socket.socket() as reservation:
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
-    spec = {
-        'log': {'loglevel': 'error'},
-        'inbounds': [{'listen': '127.0.0.1', 'port': port, 'protocol': 'socks',
-                      'settings': {'auth': 'noauth', 'udp': False}}],
-        'outbounds': [{'protocol': 'vless', 'settings': {'vnext': [{
+    enc = client_encryption(inbound['settings']['decryption'])
+    stream_settings = {
+        'network': 'xhttp', 'security': 'tls',
+        'tlsSettings': {'serverName': health['serverName'], 'allowInsecure': False},
+        'xhttpSettings': {**inbound['streamSettings']['xhttpSettings'],
+                          'host': health['serverName']},
+    }
+    flat_outbound = {
+        'protocol': 'vless',
+        'settings': {
+            'address': '127.0.0.1',
+            'port': health['tlsPort'],
+            'id': user['id'],
+            'encryption': enc,
+        },
+        'streamSettings': stream_settings,
+    }
+    legacy_outbound = {
+        'protocol': 'vless',
+        'settings': {'vnext': [{
             'address': '127.0.0.1', 'port': health['tlsPort'],
-            'users': [{'id': user['id'], 'encryption': client_encryption(inbound['settings']['decryption'])}],
-        }]}, 'streamSettings': {
-            'network': 'xhttp', 'security': 'tls',
-            'tlsSettings': {'serverName': health['serverName'], 'allowInsecure': False},
-            'xhttpSettings': {**inbound['streamSettings']['xhttpSettings'],
-                              'host': health['serverName']},
-        }}],
+            'users': [{'id': user['id'], 'encryption': enc}],
+        }]},
+        'streamSettings': stream_settings,
     }
     with tempfile.TemporaryDirectory(prefix='.health-', dir=BINARY.parent) as folder:
         path = Path(folder) / 'client.json'
-        path.write_text(json.dumps(spec)); path.chmod(0o600)
+        chosen = None
+        for outbound in (flat_outbound, legacy_outbound):
+            spec = {
+                'log': {'loglevel': 'error'},
+                'inbounds': [{'listen': '127.0.0.1', 'port': port, 'protocol': 'socks',
+                              'settings': {'auth': 'noauth', 'udp': False}}],
+                'outbounds': [outbound],
+            }
+            path.write_text(json.dumps(spec)); path.chmod(0o600)
+            if run([str(client_binary), 'run', '-test', '-c', str(path)], timeout=10).returncode == 0:
+                chosen = spec
+                break
+        if chosen is None:
+            return False
         with open(Path(folder) / 'client.log', 'w') as client_log:
             client = subprocess.Popen([str(client_binary), 'run', '-c', str(path)],
                                       stdout=client_log, stderr=subprocess.STDOUT)
