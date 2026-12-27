@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# VLESS + XHTTP + TLS 独立安装脚本（生产级基线版），适用于 Debian/Ubuntu。
+# VLESS + XHTTP + TLS 主力合一安装脚本（自动适配 IPv4 / 双栈 / 纯 IPv6），适用于 Debian/Ubuntu。
 # 公网 TCP/443 由 shared-caddy 持有，可与云盘/File Browser、NaiveProxy 或其他反代站点共享。
 # Xray 只监听 127.0.0.1 本地端口，集成差异化本地静态伪装站、h2c 零缓冲反代、
 # 随机受信任头、UseIPv4v6 出站、每日核心自动更新、nftables+MSS 1280 防火墙、
 # 深度 TCP/BBR 调优、journald 限额、fail2ban 与 SSH 仅密钥加固。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="v3.0"
+SCRIPT_VERSION="v3.1"
 XRAY_ROOT="/opt/xray-xhttp"
 XRAY_BIN="$XRAY_ROOT/xray"
 XRAY_DIR="/etc/xray-xhttp"
@@ -1094,11 +1094,59 @@ install_xray() {
   echo "已安装 Xray：$latest"
 }
 
+has_public_ipv4() {
+  local ip="${1:-}"
+  [[ -n "$ip" ]] && ip -4 route show default 2>/dev/null | grep -q .
+}
+
+preferred_domain_strategy() {
+  local ip="${1:-}"
+  if has_public_ipv4 "$ip"; then
+    printf 'UseIPv4v6'
+  else
+    printf 'UseIPv6v4'
+  fi
+}
+
 check_domain() {
-  local domain="$1" ip="$2" resolved
-  resolved="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | head -n1 || true)"
-  [[ -n "$resolved" ]] || die "未检测到 $domain 的 A 记录。"
-  [[ "$resolved" == "$ip" ]] || die "$domain 当前解析到 $resolved，不是本机公网 IPv4 $ip。"
+  local domain="$1" ip="${2:-}" resolved matched_v6="" matched_v4=""
+
+  while read -r resolved; do
+    [[ -n "$resolved" ]] || continue
+    if ip -6 route get "$resolved" 2>/dev/null | grep -Eq '(^|[[:space:]])local([[:space:]]|$)'; then
+      matched_v6="$resolved"
+      break
+    fi
+  done < <(getent ahostsv6 "$domain" 2>/dev/null | awk '$1 ~ /:/ {print $1}' | sort -u)
+
+  if [[ -n "$ip" ]]; then
+    while read -r resolved; do
+      [[ -n "$resolved" ]] || continue
+      if [[ "$resolved" == "$ip" ]]; then
+        matched_v4="$resolved"
+        break
+      fi
+    done < <(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
+  fi
+
+  if [[ -n "$matched_v4" && -n "$matched_v6" ]]; then
+    echo "已确认 $domain 双栈指向本机：A=$matched_v4，AAAA=$matched_v6"
+    return
+  fi
+  if [[ -n "$matched_v4" ]]; then
+    echo "已确认 $domain 的 A 记录指向本机 IPv4：$matched_v4"
+    return
+  fi
+  if [[ -n "$matched_v6" ]]; then
+    echo "已确认 $domain 的 AAAA 记录指向本机 IPv6：$matched_v6"
+    return
+  fi
+
+  if [[ -n "$ip" ]]; then
+    die "$domain 的 A / AAAA 记录均未指向本机（本机公网 IPv4：$ip）。"
+  else
+    die "未检测到 $domain 指向本机 IPv6 的 AAAA 记录，且本机无公网 IPv4。"
+  fi
 }
 
 shared_caddy_owns_port() {
@@ -1482,7 +1530,14 @@ install_node() {
   read -r -p "请输入已解析到本机的 XHTTP 域名/子域名：" domain
   domain="${domain#https://}"; domain="${domain%%/*}"; domain="${domain,,}"
   valid_domain "$domain" || die "域名格式不正确。"
-  ip="$(public_ipv4)"; [[ -n "$ip" ]] || die "无法检测本机公网 IPv4。"
+  local domain_strategy
+  ip="$(public_ipv4)"
+  domain_strategy="$(preferred_domain_strategy "$ip")"
+  if [[ -n "$ip" ]]; then
+    echo "检测到本机具备公网 IPv4（$ip），出站策略将设为 ${domain_strategy}（IPv4 优先、IPv6 兜底）。"
+  else
+    echo "检测到本机为纯 IPv6 环境，将自动采用 AAAA 校验，出站策略设为 ${domain_strategy}（IPv6 优先、IPv4 兜底）。"
+  fi
   if confirm_yes "是否校验域名 $domain 解析到本机 IP（多机智能 DNS 切线共享域名可输入 n 跳过）？"; then
     check_domain "$domain" "$ip"
   fi
@@ -1583,7 +1638,7 @@ install_node() {
       "tag": "direct",
       "streamSettings": {
         "sockopt": {
-          "domainStrategy": "UseIPv4v6"
+          "domainStrategy": "$domain_strategy"
         }
       }
     }
@@ -1767,17 +1822,21 @@ harden_existing_node() {
   domain="$(info_value DOMAIN)"
   [[ -n "$domain" ]] || die "未能读取现有节点域名。"
 
-  # 补齐 UseIPv4v6 与 access: none（完全不动 UUID / path / decryption / port）
-  python3 - "$XRAY_CONFIG" <<'PY'
+  local cur_ip domain_strategy
+  cur_ip="$(public_ipv4)"
+  domain_strategy="$(preferred_domain_strategy "$cur_ip")"
+  # 补齐出站策略与 access: none（完全不动 UUID / path / decryption / port）
+  python3 - "$XRAY_CONFIG" "$domain_strategy" <<'PY'
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
+strategy = sys.argv[2]
 cfg = json.loads(p.read_text(encoding="utf-8"))
 cfg.setdefault("log", {})["loglevel"] = "warning"
 cfg["log"]["access"] = "none"
 obs = cfg.get("outbounds") or []
 if obs and isinstance(obs[0], dict):
-    obs[0].setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = "UseIPv4v6"
+    obs[0].setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = strategy
 tmp = p.with_suffix(".tmp.json")
 tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 tmp.chmod(0o600)
