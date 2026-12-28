@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
-  [string]$HostName = "203.0.113.10",
+  [Parameter(Mandatory = $true)]
+  [string]$HostName,
   [string]$UserName = "ubuntu",
-  [string]$IdentityFile = "C:\path\to\id_ed25519",
-  [string]$DestinationRoot = "C:\Users\user\OpenClaw-Backups",
+  [Parameter(Mandatory = $true)]
+  [string]$IdentityFile,
+  [string]$DestinationRoot = (Join-Path $HOME "OpenClaw-Backups"),
   [switch]$Consistent
 )
 
