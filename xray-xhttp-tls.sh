@@ -6,7 +6,7 @@
 # 深度 TCP/BBR 调优、journald 限额、fail2ban 与 SSH 仅密钥加固。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="v3.2.1"
+SCRIPT_VERSION="v3.2.2"
 XRAY_ROOT="/opt/xray-xhttp"
 XRAY_BIN="$XRAY_ROOT/xray"
 XRAY_DIR="/etc/xray-xhttp"
@@ -30,6 +30,7 @@ CADDY_DATA_DIR="${CADDY_STATE_DIR}/data"
 CADDY_CONFIG_DIR="${CADDY_STATE_DIR}/config"
 CADDY_RELEASE_API="https://api.github.com/repos/klzgrad/forwardproxy/releases/latest"
 CADDY_RELEASE_ASSET="caddy-forwardproxy-naive.tar.xz"
+CADDY_OFFICIAL_API="https://api.github.com/repos/caddyserver/caddy/releases/latest"
 DEFAULT_STATIC_SITE_DIR="/var/www/site"
 FW_SCRIPT="/usr/local/sbin/ej-firewall.sh"
 FW_SERVICE="/etc/systemd/system/ej-firewall.service"
@@ -70,7 +71,7 @@ valid_domain() {
 install_deps() {
   command -v apt-get >/dev/null 2>&1 || die "仅支持 Debian/Ubuntu（apt-get）。"
   local missing=() cmd
-  for cmd in curl unzip openssl qrencode getent ss jq tar xz sha256sum python3 nft fail2ban-client; do
+  for cmd in curl unzip openssl qrencode getent ss jq tar xz sha256sum sha512sum python3 nft fail2ban-client; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
   (( ${#missing[@]} == 0 )) && return
@@ -1273,32 +1274,69 @@ ensure_443_available_for_shared_caddy() {
 }
 
 fetch_caddy_release() {
-  local release_json
-  release_json="$(curl -fsSL --max-time 30 "$CADDY_RELEASE_API")" || die "Failed to query Caddy/NaiveProxy release."
-  CADDY_RELEASE_TAG="$(jq -er '.tag_name' <<<"$release_json")" || die "Caddy/NaiveProxy release has no tag."
-  CADDY_RELEASE_URL="$(jq -er --arg name "$CADDY_RELEASE_ASSET" '.assets[] | select(.name == $name) | .browser_download_url' <<<"$release_json")" ||
-    die "Caddy/NaiveProxy release is missing $CADDY_RELEASE_ASSET."
-  CADDY_RELEASE_DIGEST="$(jq -er --arg name "$CADDY_RELEASE_ASSET" '.assets[] | select(.name == $name) | .digest // ""' <<<"$release_json" |
-    sed 's/^sha256://')" || true
+  local machine release_json ver
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64)
+      CADDY_ARCH_MODE="forwardproxy"
+      release_json="$(curl -fsSL --max-time 30 "$CADDY_RELEASE_API")" || die "无法获取 Caddy/NaiveProxy 发布信息。"
+      CADDY_RELEASE_TAG="$(jq -er '.tag_name' <<<"$release_json")" || die "Caddy/NaiveProxy 发布信息缺少版本号。"
+      CADDY_RELEASE_ASSET_NAME="$CADDY_RELEASE_ASSET"
+      CADDY_RELEASE_URL="$(jq -er --arg name "$CADDY_RELEASE_ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' <<<"$release_json")" ||
+        die "Caddy/NaiveProxy 发布缺少 $CADDY_RELEASE_ASSET_NAME。"
+      CADDY_RELEASE_DIGEST="$(jq -er --arg name "$CADDY_RELEASE_ASSET_NAME" '.assets[] | select(.name == $name) | .digest // ""' <<<"$release_json" |
+        sed 's/^sha256://')" || true
+      CADDY_CHECKSUMS_URL=""
+      ;;
+    aarch64|arm64)
+      CADDY_ARCH_MODE="official-arm64"
+      release_json="$(curl -fsSL --max-time 30 "$CADDY_OFFICIAL_API")" || die "无法获取官方 Caddy ARM64 发布信息。"
+      CADDY_RELEASE_TAG="$(jq -er '.tag_name' <<<"$release_json")" || die "官方 Caddy 发布信息缺少版本号。"
+      ver="${CADDY_RELEASE_TAG#v}"
+      CADDY_RELEASE_ASSET_NAME="caddy_${ver}_linux_arm64.tar.gz"
+      CADDY_RELEASE_URL="$(jq -er --arg name "$CADDY_RELEASE_ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' <<<"$release_json")" ||
+        die "官方 Caddy 发布缺少 $CADDY_RELEASE_ASSET_NAME。"
+      CADDY_CHECKSUMS_URL="$(jq -er --arg name "caddy_${ver}_checksums.txt" '.assets[] | select(.name == $name) | .browser_download_url' <<<"$release_json")" ||
+        die "官方 Caddy 发布缺少校验文件 caddy_${ver}_checksums.txt。"
+      CADDY_RELEASE_DIGEST=""
+      ;;
+    *)
+      die "不支持的 CPU 架构：$machine"
+      ;;
+  esac
 }
 
 ensure_caddy_binary() {
   [[ -x "$CADDY_BIN" ]] && return
 
-  local tmp archive binary
+  local tmp archive binary checksums expected
   tmp="$(mktemp -d)"
-  archive="$tmp/$CADDY_RELEASE_ASSET"
-  fetch_caddy_release
-  curl -fL --retry 3 "$CADDY_RELEASE_URL" -o "$archive"
-  if [[ -n "${CADDY_RELEASE_DIGEST:-}" ]]; then
-    printf '%s  %s\n' "$CADDY_RELEASE_DIGEST" "$archive" | sha256sum -c - >/dev/null ||
-      die "Caddy/NaiveProxy archive SHA-256 verification failed."
+  fetch_caddy_release || { rm -rf "$tmp"; exit 1; }
+  archive="$tmp/$CADDY_RELEASE_ASSET_NAME"
+  curl -fL --retry 3 --max-time 120 "$CADDY_RELEASE_URL" -o "$archive" || { rm -rf "$tmp"; die "Caddy 安装包下载失败。"; }
+
+  if [[ "$CADDY_ARCH_MODE" == "forwardproxy" ]]; then
+    if [[ -n "${CADDY_RELEASE_DIGEST:-}" ]]; then
+      printf '%s  %s\n' "$CADDY_RELEASE_DIGEST" "$archive" | sha256sum -c - >/dev/null || { rm -rf "$tmp"; die "Caddy/NaiveProxy 安装包 SHA-256 校验失败。"; }
+    fi
+    tar -xJf "$archive" -C "$tmp" || { rm -rf "$tmp"; die "Caddy/NaiveProxy 安装包解压失败。"; }
+    binary="$tmp/caddy-forwardproxy-naive/caddy"
+  else
+    checksums="$tmp/checksums.txt"
+    curl -fL --retry 3 --max-time 30 "$CADDY_CHECKSUMS_URL" -o "$checksums" || { rm -rf "$tmp"; die "官方 Caddy 校验文件下载失败。"; }
+    expected="$(awk -v name="$CADDY_RELEASE_ASSET_NAME" '$2 == name { print $1; exit }' "$checksums")"
+    if [[ -z "$expected" ]] || ! printf '%s  %s\n' "$expected" "$archive" | sha512sum -c - >/dev/null; then
+      rm -rf "$tmp"
+      die "官方 Caddy ARM64 安装包 SHA-512 校验失败。"
+    fi
+    tar -xzf "$archive" -C "$tmp" caddy || { rm -rf "$tmp"; die "官方 Caddy ARM64 安装包解压失败。"; }
+    binary="$tmp/caddy"
   fi
-  tar -xJf "$archive" -C "$tmp"
-  binary="$tmp/caddy-forwardproxy-naive/caddy"
-  [[ -x "$binary" ]] || die "Caddy/NaiveProxy archive is incomplete."
+
+  [[ -x "$binary" ]] || { rm -rf "$tmp"; die "Caddy 安装包不完整。"; }
   install -m 755 "$binary" "$CADDY_BIN"
   rm -rf "$tmp"
+  echo "已安装 Caddy：${CADDY_RELEASE_TAG}（${CADDY_ARCH_MODE}，校验通过）"
 }
 
 ensure_shared_caddy_user() {
@@ -1995,7 +2033,7 @@ PY
   systemctl daemon-reload
   restart_xray
   install_auto_updater "$domain"
-  echo "现有节点已无损补齐全部生产级加固、内核调优、UseIPv4v6 出站与每日自动更新（连接参数未变）。"
+  echo "现有节点已无损补齐全部生产级加固、内核调优、${domain_strategy} 出站与每日自动更新（连接参数未变）。"
 }
 
 regen_static_site() {
